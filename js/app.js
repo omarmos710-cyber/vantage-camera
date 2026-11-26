@@ -3,7 +3,7 @@ import { AI, Track } from './bridge.js';
 import { POSES, POSE_CATS, fitPose, poseThumb, matchPose } from './poses.js';
 import { Editor, LOOKS, SLIDERS, FRAMES, composeFrame } from './editor.js';
 import * as store from './store.js';
-import { addExif, dataURLBytes } from './exif.js';
+import { addExif, dataURLBytes, readFocal35 } from './exif.js';
 import { Tracker } from './tracker.js';
 
 const $ = (s) => document.querySelector(s);
@@ -15,7 +15,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const ASPECTS = [['3:4', 3 / 4], ['4:5', 4 / 5], ['1:1', 1], ['2:3', 2 / 3], ['9:16', 9 / 16], ['4:3', 4 / 3], ['3:2', 3 / 2], ['16:9', 16 / 9]];
 const GRIDS = ['Off', 'Rule of thirds', 'Golden ratio', 'Diagonals', 'Golden spiral', 'Center square'];
 const SET_KEY = 'vantage.settings.v1';
-const set = Object.assign({ shareOnSave: true, level: true, hist: false, zebra: false, peak: false, coach: true, autoshoot: false, fullres: false, sound: true, grid: 1, aspect: 0, timer: 0 }, (() => { try { return JSON.parse(localStorage.getItem(SET_KEY)) || {}; } catch (e) { return {}; } })());
+const set = Object.assign({ nativeCapture: true, shareOnSave: true, level: true, hist: false, zebra: false, peak: false, coach: true, autoshoot: false, fullres: false, sound: true, grid: 1, aspect: 0, timer: 0 }, (() => { try { return JSON.parse(localStorage.getItem(SET_KEY)) || {}; } catch (e) { return {}; } })());
 const saveSet = () => { try { localStorage.setItem(SET_KEY, JSON.stringify(set)); } catch (e) {} };
 const st = {
   screen: 'start', cam: 'photo', mode: 'live', // live | scanning | pick | guide
@@ -296,14 +296,15 @@ async function scan({ silent = false } = {}) {
       exitGuide(true); st.mode = 'scanning'; st.dz = 1; positionVideo();
       $('#scanFx').hidden = false; $('#btnScan').classList.add('busy'); pill('Finding your shot…'); $('#shotSheet').hidden = true;
       // look through the widest lens so shots can go beyond your current view
-      if (hw.mode === 'virtual' && hw.disp > hw.min + 0.01) { st.restoreZoom = hw.disp; await applyHw(hw.min); await sleep(450); }
+      st.prevView = null;
+      if (hw.mode === 'virtual' && hw.disp > hw.min + 0.01) { const v = baseView(), k = hw.min / hw.disp; st.prevView = { x: 0.5 - (v.w * k) / 2, y: 0.5 - (v.h * k) / 2, w: v.w * k, h: v.h * k }; st.restoreZoom = hw.disp; await applyHw(hw.min); await sleep(450); }
       markZoom();
     }
     await warmAI(!silent);
     const thumbC = silent ? null : grab(480);
     const big = imgData(grab(640)), small = imgData(grab(320)), trackImg = imgData(grab(360, undefined, gc3));
-    const view = viewRect();
-    const r = await ai.scan({ big, small, ar: st.ar, minCropW: minCropW(), sensors: { pitch: st.pitch, roll: rollRel() }, max: 6 });
+    const view = (!silent && st.prevView) || viewRect();
+    const r = await ai.scan({ big, small, ar: st.ar, minCropW: minCropW(), sensors: { pitch: st.pitch, roll: rollRel(), atWidest: hw.mode !== 'virtual' || hw.disp <= hw.min + 0.01 }, mirror: st.mirror, max: 6 });
     st.scan = { ...r, trackImg, t: performance.now(), hwZoom: hw.zoom, view, thumb: thumbC };
     if (!silent) freeze(thumbC);
     if (!silent && st.prevBest != null && st.lastMoveAt && performance.now() - st.lastMoveAt < 120000 && r.shots[0]) { const a = Math.round(st.prevBest * 100), b2 = Math.round(r.shots[0].final * 100); toast(b2 > a ? `Better! Best-shot score ${a} → ${b2}` : `Best-shot score ${a} → ${b2} — try the move a bit more`, 3500); st.lastMoveAt = 0; }
@@ -364,8 +365,9 @@ async function startGuide(i) {
   $('#shotSheet').hidden = true;
   if (hw.mode === 'virtual') {
     // switch to the longest optical lens that still contains the whole shot → sharper capture
-    const b = baseView(), need = hw.disp * (b.w / s.crop.w);
-    let pick = hw.disp; for (const d of opticalStops()) if (d <= need * 0.95 && d > pick) pick = d;
+    const b = baseView();
+    const fits = (d) => { const zr = d / hw.disp, c = { x: (s.crop.x - 0.5) * zr + 0.5, y: (s.crop.y - 0.5) * zr + 0.5, w: s.crop.w * zr, h: s.crop.h * zr }; return c.x >= b.x + 0.02 && c.y >= b.y + 0.02 && c.x + c.w <= b.x + b.w - 0.02 && c.y + c.h <= b.y + b.h - 0.02; };
+    let pick = hw.disp; for (const d of opticalStops()) if (d > pick && fits(d)) pick = d;
     if (pick !== hw.disp) {
       const zr = pick / hw.disp;
       start = { x: (s.crop.x - 0.5) * zr + 0.5, y: (s.crop.y - 0.5) * zr + 0.5, w: s.crop.w * zr, h: s.crop.h * zr };
@@ -373,14 +375,20 @@ async function startGuide(i) {
     }
   }
   st.restoreZoom = null;
-  st.target = s; st.mode = 'guide';
+  st.target = s; st.mode = 'guide'; st.lostSince = 0;
   // small shots get a sharper tracking image (≈40 px across the shot)
   st.trackRes = Math.round(clamp(40 / start.w, 200, 360));
   await track.init(cloneImg(st.scan.trackImg), s.crop, start); // reference = the exact frame the shot was chosen from
   st.zf = 1;
   st.tr = { region: { ...start }, conf: 1, trusted: true, lost: false };
+  st.lastGood = { ...start }; // so an out-of-view shot still gets a direction from the very first frame
   $('#btnScan').hidden = true; $('#btnCancel').hidden = false;
   tip(s.tip);
+  if (set.nativeCapture) {
+    const w1 = start.w / (hw.disp || 1); // width the shot will have in the native 1× photo
+    const lens = w1 > 0.92 ? '0.5×' : w1 < 0.3 && (hw.max || 1) >= 2 ? (w1 < 0.2 && hw.max >= 3 ? '3×' : '2×') : null;
+    if (lens) tip(`${s.tip} In the iPhone camera, tap ${lens}.`);
+  }
 }
 function exitGuide(keepZoom) {
   unfreeze(); st.lastGood = null;
@@ -416,7 +424,7 @@ function guideStatus(res) {
   if (res.trusted) st.lastGood = { ...r };
   const lg = st.lastGood, edgeDir = lg ? (() => { const cx = lg.x + lg.w / 2, cy = lg.y + lg.h / 2; let dx = cx - (vr.x + vr.w / 2); if (st.mirror) dx = -dx; const dy = cy - (vr.y + vr.h / 2); const hh = Math.abs(dx) > vr.w * 0.3 ? (dx > 0 ? 'right' : 'left') : '', vv = Math.abs(dy) > vr.h * 0.3 ? (dy > 0 ? 'down' : 'up') : ''; return [vv, hh].filter(Boolean).join(' & '); })() : '';
   if ((res.lost || !res.trusted) && edgeDir) status = `Aim ${edgeDir}`;
-  else if (res.lost) status = 'Lost it — point back at the scene';
+  else if (res.lost) { status = 'Lost it — point back, or tap ✦ to re-scan'; $('#btnScan').hidden = false; }
   else if (!res.trusted || !res.steady) status = 'Finding the shot…';
   else if (r.w > b.w * 1.03) {
     const wider = hw.mode === 'virtual' ? opticalStops().filter((d) => d < hw.disp - 0.01).pop() : null;
@@ -426,14 +434,14 @@ function guideStatus(res) {
   else if (Math.abs(ndx) > 0.05 || Math.abs(ndy) > 0.05) {
     const h = Math.abs(ndx) > 0.05 ? (ndx > 0 ? 'right' : 'left') : '', v = Math.abs(ndy) > 0.05 ? (ndy > 0 ? 'down' : 'up') : '';
     status = 'Aim ' + [v, h].filter(Boolean).join(' & ');
-  } else if (Math.abs(st.dz - desired) / desired > 0.07 && desired <= 10) status = 'Hold — framing…';
+  } else if (st.dzT && Math.abs(st.dz - st.dzT) / st.dzT > 0.07) status = 'Hold — framing…';
   else if (rr != null && Math.abs(rr) > 2 && set.level) status = `Level it (${rr < 0 ? '↺' : '↻'} ${Math.abs(rr).toFixed(0)}°)`;
   else if (st.steady > 25) status = 'Hold steady';
   else if (res.weak) { status = 'Ready (low-detail area)'; ready = true; }
-  else { status = 'Ready'; ready = true; }
+  else { status = set.nativeCapture ? 'Ready — tap to shoot' : 'Ready'; ready = true; }
   pill(`${esc(st.target.title)}<b>${esc(status)}</b>`, ready);
   $('#btnShutter').classList.toggle('ready', ready);
-  if (ready) { if (!st.readySince) { st.readySince = performance.now(); readyChime(); } if (set.autoshoot && performance.now() - st.readySince > 700) { st.readySince = Infinity; capture(); } }
+  if (ready) { if (!st.readySince) { st.readySince = performance.now(); readyChime(); } if (set.autoshoot && !set.nativeCapture && performance.now() - st.readySince > 700) { st.readySince = Infinity; capture(); } }
   else st.readySince = 0;
 }
 function autoZoomStep() {
@@ -459,8 +467,9 @@ let poseBusy = false;
 async function poseStep() {
   if (poseBusy || !st.pose) return; poseBusy = true;
   try {
-    const d = imgData(grab(256, viewRect(), gc2)), aspect = d.width / d.height;
-    const lms = await ai.pose(d);
+    const multi = st.pose.figs.length > 1;
+    const d = imgData(grab(multi ? 448 : 288, viewRect(), gc2)), aspect = d.width / d.height;
+    const lms = multi ? await ai.poses(d, st.pose.figs.length + 1) : await ai.pose(d);
     st.lm = lms[0] || null; st.lms = lms;
     const m = lms.length ? matchPose(st.pose, lms, aspect, st.mirror) : null;
     st.match = m;
@@ -698,6 +707,7 @@ $('#btnStart').onclick = async () => {
 $('#btnShutter').onclick = () => {
   if (set.nativeCapture && st.mode === 'guide' && st.tr && st.tr.trusted) {
     st.native = { ref: imgData(grab(360, undefined, document.createElement('canvas'))), region: { ...st.tr.region }, disp: hw.disp, mirror: st.mirror, ev: caps.exposureCompensation ? 0 : st.ev, title: st.target?.title };
+    $('#nativeIn').setAttribute('capture', st.mirror ? 'user' : 'environment');
     $('#nativeIn').click(); return;
   }
   capture();
@@ -710,11 +720,19 @@ $('#nativeIn').onchange = async (e) => {
     const c = await blobToCanvas(f);
     // find the guided framing inside the native photo (the native camera opens at 1×)
     const t = new Tracker(); t.init(N.ref, N.region);
-    const s = 1 / (N.disp || 1), r = N.region, cx = (r.x + r.w / 2 - 0.5) * s + 0.5, cy = (r.y + r.h / 2 - 0.5) * s + 0.5;
-    const small = imgData(scaled(c, 360));
+    // scale between the live view and the native photo from their focal lengths (iPhone main lens ≈ 26 mm)
+    let f35 = null; try { f35 = readFocal35(new Uint8Array(await f.slice(0, 131072).arrayBuffer())); } catch (err) {}
+    const s = (f35 || 26) / (26 * (N.disp || 1)), r = N.region, cx = (r.x + r.w / 2 - 0.5) * s + 0.5, cy = (r.y + r.h / 2 - 0.5) * s + 0.5;
+    const small = imgData(scaled(c, 480));
     const res = t.locate(small, { x: cx - (r.w * s) / 2, y: cy - (r.h * s) / 2, w: r.w * s, h: r.h * s });
     let crop = null;
-    if (res && res.conf > 0.5) { const q = res.region; crop = { x: clamp(q.x, 0, 1), y: clamp(q.y, 0, 1), w: Math.min(q.w, 1 - clamp(q.x, 0, 1)), h: Math.min(q.h, 1 - clamp(q.y, 0, 1)), i: 'guided' }; }
+    if (res && res.conf > 0.5) {
+      // keep the shape: if the framing pokes outside the photo, shrink both sides together around its centre
+      const q = res.region, qcx = q.x + q.w / 2, qcy = q.y + q.h / 2;
+      const k = Math.min(1, 1 / q.w, 1 / q.h, (2 * Math.min(qcx, 1 - qcx)) / q.w, (2 * Math.min(qcy, 1 - qcy)) / q.h);
+      const w = q.w * k, h = q.h * k;
+      if (k > 0.6) crop = { x: clamp(qcx - w / 2, 0, 1 - w), y: clamp(qcy - h / 2, 0, 1 - h), w, h, i: 'guided' };
+    }
     const blob = f; let recId = null;
     try { recId = await store.add({ blob, thumb: scaledThumb(c), t: Date.now(), w: c.width, h: c.height, original: true }); } catch (err) {}
     exitGuide(); loader('');
@@ -764,6 +782,8 @@ document.addEventListener('visibilitychange', async () => {
 // ---------------- editor ----------------
 let ed = null, E = null;
 const edCanvas = $('#edCanvas'), glc = document.createElement('canvas');
+glc.addEventListener('webglcontextlost', (e) => e.preventDefault());
+glc.addEventListener('webglcontextrestored', () => { try { const src = ed && ed.src; ed = new Editor(glc); if (src) ed.setImage(src); if (E) renderPreview(); } catch (err) { toast('Editor restarted'); } });
 async function openEditor(canvas, init = {}) {
   show('edit');
   if (!ed) ed = new Editor(glc);
@@ -1042,7 +1062,13 @@ $('#fileIn').onchange = async (e) => {
 
 // ---------------- boot ----------------
 requestAnimationFrame(loop);
-if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js').catch(() => {});
+if ('serviceWorker' in navigator && location.protocol === 'https:') {
+  navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' }).then((r) => r.update()).catch(() => {});
+  // a new version finished installing → reload into it, but only when not in the middle of something
+  let reloaded = false;
+  navigator.serviceWorker.addEventListener('controllerchange', () => { if (reloaded) return; if (st.screen === 'start') { reloaded = true; location.reload(); } else st.updateReady = true; });
+}
+document.addEventListener('visibilitychange', () => { if (document.hidden && st.updateReady && st.screen !== 'edit') location.reload(); });
 try { navigator.storage?.persist?.(); } catch (e) {}
 if (!window.isSecureContext) $('#startNote').textContent = 'Open this app over https:// for camera access.';
 window.__vantage = { st, set, scan, startGuide, capture, openEditor, ai, get E() { return E; } };

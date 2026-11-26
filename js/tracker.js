@@ -62,18 +62,22 @@ export class Tracker {
   // find the reference shot inside a different photo (e.g. the native iPhone photo) around a predicted region
   locate(img, pred) {
     this.region = { ...pred }; this.bad = 10; this.streak = 0;
-    let r = null; for (let i = 0; i < 3; i++) { r = this.update(img, 1); if (r.trusted) break; this.bad = Math.max(this.bad, 4); }
-    return r;
+    let r = null;
+    for (let i = 0; i < 2; i++) { r = this.update(img, 1, 1, { raw: true }); if (r.conf > 0.6) break; this.bad = 10; }
+    // fine pass: small scale steps around the coarse answer
+    this.bad = 0; this.streak = 0;
+    const f = this.update(img, 1, 1, { raw: true, scales: [0.9, 0.95, 1, 1.05, 1.1], win: 0.06 });
+    return f.conf >= r.conf - 0.02 ? f : r;
   }
   // zf: the camera zoomed by this factor (about the frame centre) since the last frame
-  update(img, scaleHint = 1, zf = 1) {
+  update(img, scaleHint = 1, zf = 1, opt = {}) {
     const G = toGray(img);
     const prev = this.region;
     if (zf !== 1) { prev.x = (prev.x - 0.5) * zf + 0.5; prev.y = (prev.y - 0.5) * zf + 0.5; prev.w *= zf; prev.h *= zf; this.bad = Math.max(this.bad, 1); }
     if (scaleHint !== 1) { const cx = prev.x + prev.w / 2, cy = prev.y + prev.h / 2; prev.w *= scaleHint; prev.h *= scaleHint; prev.x = cx - prev.w / 2; prev.y = cy - prev.h / 2; }
     const searching = this.bad > 3;
-    const scales = searching ? [0.7, 0.85, 1, 1.18, 1.4] : [0.94, 1, 1.06];
-    const win = searching ? 0.45 : 0.22;
+    const scales = opt.scales || (searching ? [0.7, 0.85, 1, 1.18, 1.4] : [0.94, 1, 1.06]);
+    const win = opt.win ?? (searching ? 0.45 : 0.22);
     let best = null;
     for (const k of scales) {
       const rw = prev.w * k, rh = prev.h * k;
@@ -128,7 +132,7 @@ export class Tracker {
     // a confident lock that suddenly jumps more than half a shot-width is treated as suspect
     if (trusted && this.streak > 0) { const r = best.region, jx = Math.abs(r.x + r.w / 2 - (prev.x + prev.w / 2)) / prev.w, jy = Math.abs(r.y + r.h / 2 - (prev.y + prev.h / 2)) / prev.h; if (Math.max(jx, jy) > 0.5) trusted = false; }
     if (best && best.raw > 0.45 && (trusted || this.bad < 2)) {
-      const a = trusted ? 0.7 : 0.35, r = best.region;
+      const a = opt.raw ? 1 : trusted ? 0.7 : 0.35, r = best.region;
       this.region = { x: prev.x * (1 - a) + r.x * a, y: prev.y * (1 - a) + r.y * a, w: prev.w * (1 - a) + r.w * a, h: prev.h * (1 - a) + r.h * a };
     }
     this.conf = best ? best.raw : 0; this.margin = best ? best.margin : 0;

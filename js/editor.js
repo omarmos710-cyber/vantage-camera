@@ -51,7 +51,7 @@ void main(){
  c=mix(c,c*.86+.08,fade);
  vec2 d=uv-.5;d.x*=asp;float v=smoothstep(.85,.2,length(d)*1.1);
  c*=mix(1.,v,vignette);
- c+=(hash(uv*1000.)-.5)*grain*.12;
+ c+=(hash(floor(uv/tx))-.5)*grain*.12;
  gl_FragColor=vec4(clamp(c,0.,1.),1.);
 }`;
 

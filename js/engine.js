@@ -155,8 +155,12 @@ function vanishingPoint(lines, w, h) {
   if (support.length < 3) return null;
   const strength = support.reduce((a, l) => a + l.len, 0) / Math.hypot(w, h);
   const pos = support.filter((l) => segAngle(l) > 0).length, neg = support.length - pos;
-  const valid = strength > 0.7 && support.length >= 4 && Math.min(pos, neg) >= 1;
-  return { x: best.x / w, y: best.y / h, support, strength, valid };
+  const nearEdge = (x, y) => x < w * 0.07 || x > w * 0.93 || y < h * 0.07 || y > h * 0.93;
+  const anchored = support.filter((l) => nearEdge(l.x1, l.y1) || nearEdge(l.x2, l.y2)).length;
+  const angs = support.map((l) => segAngle(l)), spread = Math.max(...angs) - Math.min(...angs);
+  const far = support.filter((l) => Math.max(Math.hypot(l.x1 - best.x, l.y1 - best.y), Math.hypot(l.x2 - best.x, l.y2 - best.y)) > 0.35 * Math.hypot(w, h)).length;
+  const valid = strength > 0.7 && support.length >= 4 && Math.min(pos, neg) >= 1 && (anchored >= 1 || spread >= 120);
+  return { x: best.x / w, y: best.y / h, support, strength, valid, anchored, spread, far };
 }
 function intersect(a, b) {
   const d = (a.x1 - a.x2) * (b.y1 - b.y2) - (a.y1 - a.y2) * (b.x1 - b.x2);
@@ -224,7 +228,7 @@ const VOCAB = {
   architecture: ['palace', 'monastery', 'mosque', 'church', 'castle', 'dome', 'bell cote', 'triumphal arch', 'obelisk', 'stupa', 'planetarium', 'boathouse', 'cinema', 'prison', 'steel arch bridge', 'suspension bridge', 'viaduct', 'pier', 'water tower', 'beacon', 'tile roof', 'vault', 'pedestal', 'megalith', 'fountain', 'stone wall', 'patio', 'greenhouse', 'barn', 'mobile home', 'apiary', 'pole', 'flagpole'],
   landscape: ['alp', 'cliff', 'valley', 'volcano', 'promontory', 'sandbar', 'seashore', 'lakeside', 'geyser', 'coral reef', 'breakwater', 'dam', 'canoe', 'yawl', 'catamaran', 'schooner', 'speedboat', 'paddle', 'boat', 'daisy', 'yellow lady\'s slipper', 'rapeseed', 'hay', 'corn', 'buckeye', 'acorn', 'mountain bike'],
   street: ['traffic light', 'street sign', 'streetcar', 'cab', 'minivan', 'trolleybus', 'parking meter', 'moving van', 'tram', 'police van', 'car', 'bus', 'truck', 'stop sign', 'bicycle', 'motorcycle', 'fire hydrant', 'bench', 'tricycle', 'scooter', 'garbage truck', 'sports car', 'convertible', 'limousine', 'jeep'],
-  animal: ['cat', 'dog', 'bird', 'horse', 'sheep', 'cow', 'elephant', 'bear', 'zebra', 'giraffe', 'tabby', 'retriever', 'terrier', 'spaniel', 'poodle', 'pug', 'chihuahua', 'persian cat', 'siamese cat', 'egyptian cat', 'tiger cat', 'hen', 'cock', 'goldfish', 'parrot', 'macaw'],
+  animal: ['cat', 'dog', 'bird', 'horse', 'sheep', 'cow', 'elephant', 'bear', 'zebra', 'giraffe', 'baboon', 'monkey', 'macaque', 'gorilla', 'chimpanzee', 'orangutan', 'lemur', 'fox', 'wolf', 'lion', 'tiger', 'leopard', 'cheetah', 'panda', 'koala', 'hare', 'rabbit', 'hamster', 'squirrel', 'deer', 'ox', 'ram', 'goat', 'camel', 'llama', 'otter', 'seal', 'penguin', 'owl', 'eagle', 'parrot', 'duck', 'goose', 'swan', 'flamingo', 'peacock', 'turtle', 'lizard', 'frog', 'butterfly', 'admiral', 'monarch', 'ringlet', 'bee', 'ladybug', 'fish', 'shark', 'whale', 'dolphin', 'samoyed', 'retriever', 'terrier', 'spaniel', 'shepherd', 'poodle', 'husky', 'collie', 'corgi', 'beagle', 'tabby', 'retriever', 'terrier', 'spaniel', 'poodle', 'pug', 'chihuahua', 'persian cat', 'siamese cat', 'egyptian cat', 'tiger cat', 'hen', 'cock', 'goldfish', 'parrot', 'macaw'],
 };
 function vocabScore(labels, list) {
   let s = 0;
@@ -503,6 +507,12 @@ function buildSubjects(ctx, ai, persons) {
       subs.push({ id: 'o' + subs.length, type: ANIMALS.includes(o.label) ? 'animal' : 'object', label: niceLabel(o.label), rawLabel: o.label, box: o.box, score: o.score, sem: o.score, named: o.score >= 0.5 });
     }
   }
+  // a plant standing in a vase/pot is one subject
+  for (const pl of subs.filter((q) => q.rawLabel === 'potted plant')) for (const v of subs.filter((q) => q.rawLabel === 'vase' && q !== pl)) {
+    const xo = Math.min(pl.box.x + pl.box.w, v.box.x + v.box.w) - Math.max(pl.box.x, v.box.x);
+    if (xo > Math.min(pl.box.w, v.box.w) * 0.4 && gapBetween(pl.box, v.box) < 0.04 && v.box.y + v.box.h > pl.box.y + pl.box.h * 0.5) { pl.box = union(pl.box, v.box); v.merged = true; }
+  }
+  for (let i = subs.length - 1; i >= 0; i--) if (subs[i].merged) subs.splice(i, 1);
   // saliency blobs
   const thr = Math.max(0.35, Sst.mean + 1.5 * Sst.std);
   const lab = new Int32Array(w * h).fill(-1);
@@ -750,7 +760,8 @@ export function compose(A, opts = {}) {
     s.selfSym = boxSymmetry(A, s.box);
     const centred = s.mass || s.selfSym > 0.72 || (A.sym.raw > 0.72 && Math.abs(anchor.x - A.sym.x) < 0.05);
     const pl = centred ? ALLP : THIRDS;
-    const r = searchShot(A, { box: s.box, subject: s, ideal, weights: W_HERO, requireInc: true }, centred ? { x: s.box.x + s.box.w / 2, y: anchor.y } : anchor, pl, widthsAround(cw0, A));
+    const pb = { x: s.box.x - s.box.w * 0.04, y: s.box.y - s.box.h * 0.04, w: s.box.w * 1.08, h: s.box.h * 1.08 };
+    const r = searchShot(A, { box: pb, subject: s, ideal, weights: W_HERO, requireInc: true }, centred ? { x: s.box.x + s.box.w / 2, y: anchor.y } : anchor, pl, widthsAround(cw0, A));
     if (r && centred && r.point === 'center') r.score *= 1.04;
     if (r) shots.push({ ...r, kind: s.colorPop ? 'color' : s.interaction ? 'action' : s.id === 'crowd' ? 'crowd' : 'hero', subject: s, label: s.label });
   }
@@ -770,8 +781,11 @@ export function compose(A, opts = {}) {
     const side = Math.abs(facing) > 0.15 ? (facing > 0 ? ['upper-left third', 'golden point (upper-left)'] : ['upper-right third', 'golden point (upper-right)']) : ['upper third', 'upper-left third', 'upper-right third'];
     const faceH = p.face ? p.face.box.h : p.box.h / 7;
     const pk = (i) => (p.pose && p.pose[i] && (p.pose[i].visibility ?? 1) > 0.5 ? p.pose[i] : null);
+    // in motion (arms up/out, legs spread)? a head-and-shoulders would lose the action
+    const kp = (i) => (p.pose && p.pose[i] && (p.pose[i].visibility ?? 1) > 0.5 ? p.pose[i] : null);
+    const dyn = p.pose && ((kp(15) && kp(11) && kp(15).y < kp(11).y) || (kp(16) && kp(12) && kp(16).y < kp(12).y) || (kp(27) && kp(28) && kp(23) && kp(24) && Math.abs(kp(27).x - kp(28).x) > Math.abs(kp(23).x - kp(24).x) * 3));
     // headshot — only with a real detected face (never the back of a head)
-    if (p.face && !p.face.derived) {
+    if (p.face && !p.face.derived && !dyn) {
       const ch = Math.max(faceH * 3.4, (eye.y - headTop) * 4), cw = ch * ar / A.aspect;
       const fb = p.face.box, box = { x: fb.x - fb.w * 0.3, y: headTop, w: fb.w * 1.6, h: fb.y + fb.h * 1.5 - headTop };
       const r = searchShot(A, { box, subject: s, ideal: 0.22, sizeSigma: 0.7, facing, headTop, headIdeal: 0.06, weights: { inc: 3, place: 2, head: 2, lead: 1.4, border: 0.8, cuts: 1.2, simple: 0.8, size: 0.8 }, requireInc: true }, eye, side, [cw * 0.9, cw, cw * 1.15].map((v) => Math.min(maxW, v)));
@@ -815,7 +829,8 @@ export function compose(A, opts = {}) {
     if (best) shots.push({ ...best, kind: 'symmetry', label: 'symmetry' });
   }
   // 5. Leading lines / vanishing point
-  if (A.vp && A.vp.valid && ['interior', 'architecture', 'street', 'landscape'].includes(A.sceneType) && A.vp.x > 0.05 && A.vp.x < 0.95 && A.vp.y > 0.05 && A.vp.y < 0.95) {
+  const linesScene = (['interior', 'architecture', 'street'].includes(A.sceneType) && (A.sceneScores[A.sceneType] || 0) >= 0.4) || (A.sceneType === 'landscape' && A.vp && A.vp.far >= 3 && A.vp.anchored >= 3);
+  if (A.vp && A.vp.valid && linesScene && A.vp.x > 0.05 && A.vp.x < 0.95 && A.vp.y > 0.05 && A.vp.y < 0.95) {
     const vp = A.vp, segLen = (c) => {
       let tot = 0, inside = 0;
       for (const l of vp.support) { tot += l.len; inside += clipLen(l, c, A.w, A.h); }
@@ -988,7 +1003,7 @@ export function labelSubjects(A, classify) {
   // an unnamed region that is really a named thing (whole pizza made of detected slices…) takes its name
   for (const s of A.subjects) {
     if (s.named || s.type === 'person') continue;
-    const o = A.subjects.filter((q) => q !== s && (q.named || ((q.type === 'object' || q.type === 'group' || q.type === 'animal') && (q.score ?? 0.6) >= 0.45)) && q.type !== 'person' && (iou(q.box, s.box) > 0.4 || insideFrac(q.box, s.box) > 0.8)).sort((a, b) => b.box.w * b.box.h - a.box.w * a.box.h)[0];
+    const o = A.subjects.filter((q) => q !== s && (q.named || ((q.type === 'object' || q.type === 'group' || q.type === 'animal') && (q.score ?? 0.6) >= 0.45)) && q.type !== 'person' && (iou(q.box, s.box) > 0.5 || insideFrac(s.box, q.box) > 0.7)).sort((a, b) => b.box.w * b.box.h - a.box.w * a.box.h)[0];
     if (o) { s.label = o.type === 'group' && o.rawLabel ? niceLabel(o.rawLabel) : o.label; s.named = true; }
   }
 }
@@ -1016,7 +1031,7 @@ export function suggestMoves(A, sensors = {}, shots = []) {
     const b = top.box, sides = [];
     if (b.x < 0.01) sides.push('left'); if (b.x + b.w > 0.99) sides.push('right'); if (b.y < 0.01) sides.push('top'); if (b.y + b.h > 0.99) sides.push('bottom');
     if (sides.length === 1) add('cut', `The ${name} is cut off at the ${sides[0]} — step back or turn ${sides[0] === 'top' ? 'up' : sides[0] === 'bottom' ? 'down' : sides[0]}.`, 0.9, sides[0]);
-    else if (sides.length > 1) add('cut', `The ${name} fills the frame and is cut off — step back (or use 0.5×).`, 0.85, 'back');
+    else if (sides.length > 1) add('cut', `The ${name} fills the frame and is cut off — step back${sensors.atWidest ? '' : ' (or use 0.5×)'}.`, 0.85, 'back');
   }
   // too small even for the tightest sharp crop → walk closer
   if (top && A.minW) {
@@ -1046,7 +1061,7 @@ export function suggestMoves(A, sensors = {}, shots = []) {
   // nearly symmetric — move to centre the axis
   if ((A.sceneType === 'interior' || A.sceneType === 'architecture') && A.sym.raw > 0.62 && Math.abs(A.sym.x - 0.5) > 0.04) add('symcenter', `This space is almost symmetric — step ${A.sym.x < 0.5 ? 'left' : 'right'} until its center line is in the middle of the frame.`, 0.75, A.sym.x < 0.5 ? 'left' : 'right');
   // one-point perspective
-  if (A.vp && A.vp.valid && ['interior', 'architecture', 'street'].includes(A.sceneType) && A.vp.strength > 1.5 && Math.abs(A.vp.x - 0.5) > 0.12 && A.vp.y > 0.25 && A.vp.y < 0.75)
+  if (A.vp && A.vp.valid && ['interior', 'architecture', 'street'].includes(A.sceneType) && (A.sceneScores[A.sceneType] || 0) >= 0.4 && A.vp.strength > 1.5 && Math.abs(A.vp.x - 0.5) > 0.12 && A.vp.y > 0.25 && A.vp.y < 0.75)
     add('vp', `The lines meet ${A.vp.x < 0.5 ? 'left' : 'right'} of centre — turn ${A.vp.x < 0.5 ? 'left' : 'right'} until they meet in the middle, then step sideways onto the space's centre line for a clean one-point perspective.`, 0.7, A.vp.x < 0.5 ? 'left' : 'right');
   // horizon splitting the frame
   if (A.horizon && A.horizon.conf > 0.5 && Math.abs(A.horizon.y - 0.5) < 0.06 && !A.indoor) {

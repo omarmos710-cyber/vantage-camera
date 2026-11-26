@@ -34,3 +34,25 @@ export function addExif(jpeg, w, h, date = new Date()) {
   return out;
 }
 export function dataURLBytes(url) { const s = atob(url.slice(url.indexOf(',') + 1)), a = new Uint8Array(s.length); for (let i = 0; i < s.length; i++) a[i] = s.charCodeAt(i); return a; }
+// read the 35 mm-equivalent focal length (tag 0xA405) from a JPEG, if present
+export function readFocal35(bytes) {
+  try {
+    let p = 2;
+    while (p + 4 < bytes.length && bytes[p] === 0xff) {
+      const marker = bytes[p + 1], len = (bytes[p + 2] << 8) | bytes[p + 3];
+      if (marker === 0xe1 && bytes[p + 4] === 0x45 && bytes[p + 5] === 0x78) {
+        const t = p + 10, le = bytes[t] === 0x49;
+        const v = new DataView(bytes.buffer, bytes.byteOffset + t);
+        const u16 = (o) => v.getUint16(o, le), u32 = (o) => v.getUint32(o, le);
+        const scan = (off, want) => { const n = u16(off); for (let i = 0; i < n; i++) { const e = off + 2 + i * 12; if (u16(e) === want) return e; } return -1; };
+        const ifd0 = u32(4), ex = scan(ifd0, 0x8769);
+        if (ex < 0) return null;
+        const exOff = u32(ex + 8), f = scan(exOff, 0xa405);
+        return f < 0 ? null : u16(f + 8) || null;
+      }
+      if (marker === 0xda) break;
+      p += 2 + len;
+    }
+  } catch (e) {}
+  return null;
+}

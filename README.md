@@ -44,3 +44,12 @@ Your photos stay in the app (IndexedDB) until you share/save them to Photos. The
 - Front-camera poses fixed (eyes/ears mirrored): 112/112 poses self-match on both cameras; chin-up check; mannequin stands where the person is.
 - Level ignored when the phone is flat (overhead food); roll averaged correctly; coach mode scans every 8 s and old boxes no longer steal taps; analysed frame is frozen while you pick shots; distinct Ready chime, audio unlocked on first tap.
 - Done button after capture; EXIF uses capture time; Save shares a pre-built full-res JPEG instantly; offline loading never waits more than 2.5 s; persistent storage requested.
+
+## Round 4
+- Guidance always reaches **Ready** (simulated user: 7/7 sessions in 1.5–3.3 s; was 1/7) — readiness now uses the zoom that's actually reachable.
+- Lens chosen by containment (longest lens whose view holds the whole shot); out-of-view shots always get a direction; "tap ✦ to re-scan" when lost.
+- **Pro quality capture on by default**: native photo scale from its EXIF 35 mm focal length, two-stage alignment (≤1.4 % of frame even when re-aimed/zoomed ±8 %), shape-preserving crop, front/back camera respected, lens hint ("in the iPhone camera, tap 0.5×/2×").
+- Couples & groups: per-person pose detection (2 people in Zidane/bus, 4 in the group; was 1/1/0).
+- Leading lines only for confident man-made scenes (no more on fur, renders, cartoons); animal vocabulary (baboon → animal); action shots never reduced to head-and-shoulders; plant+pot as one subject; hero shots keep a little air around the subject; name inheritance fixed (no "Wine glass" pancakes).
+- Front camera: left/right words and arrows flipped to match the mirrored preview; no "use 0.5×" when already at 0.5×.
+- Grain identical in preview and export; WebGL context loss recovers; updates install atomically (no mixed versions) and apply when idle.

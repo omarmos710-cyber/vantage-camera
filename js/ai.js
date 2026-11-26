@@ -77,3 +77,25 @@ export async function personMask(img) {
   r.close?.();
   return res;
 }
+// several people: find each person, then run the pose model on each crop (the single-shot model often sees only one)
+let pcan = null;
+export async function personPoses(img, maxPeople = 4) {
+  const p = await ensurePose();
+  const W = img.width, H = img.height;
+  const people = M.det.detect(img).detections.filter((d) => d.categories[0].categoryName === 'person' && d.categories[0].score > 0.4)
+    .map((d) => d.boundingBox).sort((a, b) => b.width * b.height - a.width * a.height).slice(0, maxPeople);
+  if (people.length <= 1) { try { return p.detect(img).landmarks || []; } catch (e) { return []; } }
+  let src = img;
+  if (typeof ImageData !== 'undefined' && img instanceof ImageData) { if (!src2 || src2.width !== W || src2.height !== H) src2 = mkCanvas(W, H); src2.getContext('2d').putImageData(img, 0, 0); src = src2; }
+  const out = [];
+  for (const b of people) {
+    const px = b.width * 0.2, py = b.height * 0.1;
+    const x = Math.max(0, b.originX - px), y = Math.max(0, b.originY - py), w = Math.min(W - x, b.width + 2 * px), h = Math.min(H - y, b.height + 2 * py);
+    const k = 256 / Math.max(w, h), cw = Math.max(1, Math.round(w * k)), ch = Math.max(1, Math.round(h * k));
+    if (!pcan) pcan = mkCanvas(cw, ch); pcan.width = cw; pcan.height = ch;
+    pcan.getContext('2d').drawImage(src, x, y, w, h, 0, 0, cw, ch);
+    let lm = null; try { lm = (p.detect(pcan).landmarks || [])[0]; } catch (e) {}
+    if (lm) out.push(lm.map((q) => ({ ...q, x: (x + q.x * w) / W, y: (y + q.y * h) / H })));
+  }
+  return out;
+}

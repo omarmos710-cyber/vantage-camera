@@ -29,6 +29,7 @@ export class AI {
     return this.p;
   }
   scan(a) { return this.mode === 'worker' ? this.wk.call('scan', a, [a.big.data.buffer, a.small.data.buffer]) : this.P.scanFrame(a); }
+  poses(img, max = 4) { return this.mode === 'worker' ? this.wk.call('poses', { img, max }, [img.data.buffer]) : this.P.personPoses(img, max); }
   pose(img) { return this.mode === 'worker' ? this.wk.call('pose', { img }, [img.data.buffer]) : this.P.poseOf(img); }
   mask(img) { return this.mode === 'worker' ? this.wk.call('mask', { img }, [img.data.buffer]) : this.P.personMask(img); }
 }

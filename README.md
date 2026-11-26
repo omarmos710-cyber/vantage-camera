@@ -15,4 +15,14 @@ A camera web-app that reads a scene like a photographer and walks you to the bes
 - **Coach** — background scans while you hold steady, live tips (tilt, keystone, blown highlights, low light).
 - **Editor** — 17 looks, 17 pro adjustments (incl. portrait blur via person segmentation, auto-level), 8 frames, Recompose (finds better crops in any photo), undo/redo.
 
-Your photos stay in the app (IndexedDB) until you share/save them to Photos.
+Your photos stay in the app (IndexedDB) until you share/save them to Photos. The AI library's built-in usage logging is disabled (patched URL + blocked in the service worker), so nothing about your use leaves the phone.
+
+## What's new (round 1)
+- AI + tracking run in background workers — the camera never freezes.
+- **Move coaching**: step left/right to clear the background, get lower, step back for straight walls, centre the symmetry/vanishing point, fix a half-and-half horizon, hide bright edge spots, drop clutter, walk closer.
+- Scans through the ultra-wide lens and switches to the longest optical lens that fits the shot (sharper captures); minimum crop size keeps shots ≥ ~760 px.
+- Honest tracker: only says "Ready" when the lock clearly beats look-alikes; motion prior stops jumps to repeating windows.
+- Only trusted names are shown; otherwise descriptive titles (Ornate piece, Glowing light…). Long-range face model, no faces on fruit.
+- Strict pose matching per joint incl. lean, turn, head tilt; couples/groups check everyone.
+- Every capture is auto-saved; delete asks first. Landscape formats (4:3, 3:2, 16:9).
+- Lens detection by capability (works on any iPhone language).

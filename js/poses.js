@@ -148,37 +148,66 @@ export function poseThumb(pose, size = 84) {
   return `<svg viewBox="0 0 ${size} ${size}" width="${size}" height="${size}">${figs.map((f) => figureSVG(f)).join('')}</svg>`;
 }
 
-// ---- live matching ----
+// ---- live matching (strict) ----
 const SEGS = [
-  { k: 'lA0', a: 11, b: 13, side: 'L', part: 'arm', w: 1 }, { k: 'lA1', a: 13, b: 15, side: 'L', part: 'forearm', w: 0.8 },
-  { k: 'rA0', a: 12, b: 14, side: 'R', part: 'arm', w: 1 }, { k: 'rA1', a: 14, b: 16, side: 'R', part: 'forearm', w: 0.8 },
-  { k: 'lL0', a: 23, b: 25, side: 'L', part: 'leg', w: 0.7 }, { k: 'lL1', a: 25, b: 27, side: 'L', part: 'shin', w: 0.5 },
-  { k: 'rL0', a: 24, b: 26, side: 'R', part: 'leg', w: 0.7 }, { k: 'rL1', a: 26, b: 28, side: 'R', part: 'shin', w: 0.5 },
+  { k: 'lA0', a: 11, b: 13, side: 'L', part: 'arm' }, { k: 'lA1', a: 13, b: 15, side: 'L', part: 'forearm' },
+  { k: 'rA0', a: 12, b: 14, side: 'R', part: 'arm' }, { k: 'rA1', a: 14, b: 16, side: 'R', part: 'forearm' },
+  { k: 'lL0', a: 23, b: 25, side: 'L', part: 'leg' }, { k: 'lL1', a: 25, b: 27, side: 'L', part: 'shin' },
+  { k: 'rL0', a: 24, b: 26, side: 'R', part: 'leg' }, { k: 'rL1', a: 26, b: 28, side: 'R', part: 'shin' },
 ];
-const targetAngle = (q, s) => ({ lA0: q.lA[0], lA1: q.lA[1], rA0: q.rA[0], rA1: q.rA[1], lL0: q.lL[0], lL1: q.lL[1], rL0: q.rL[0], rL1: q.rL[1] })[s.k];
-// lm: landmarks (normalized), aspect: frame w/h, mirrored: preview mirrored
-export function matchPose(pose, lm, aspect, mirrored) {
-  if (!lm || lm.length < 29) return null;
-  const q = pose.figs[0].p && figure(pose.figs[0].p).q;
-  let tot = 0, wsum = 0, worst = null;
+const NEUTRAL = { lA0: 8, lA1: 5, rA0: 8, rA1: 5, lL0: 4, lL1: 0, rL0: 4, rL1: 0 };
+const tgtOf = (q) => ({ lA0: q.lA[0], lA1: q.lA[1], rA0: q.rA[0], rA1: q.rA[1], lL0: q.lL[0], lL1: q.lL[1], rL0: q.rL[0], rL1: q.rL[1] });
+const vis = (p) => p && (p.visibility ?? 1) > 0.45;
+const wrap = (d) => ((d + 540) % 360) - 180;
+
+function matchFigure(q, lm, aspect, mirrored) {
+  const T = tgtOf(q);
+  const P = (i) => { // landmark in screen space, with sides swapped when the preview is mirrored
+    const j = mirrored && i >= 11 ? (i % 2 ? i + 1 : i - 1) : i;
+    const p = lm[j]; if (!p) return null;
+    return { x: (mirrored ? 1 - p.x : p.x) * aspect, y: p.y, visibility: p.visibility };
+  };
+  let tot = 0, wsum = 0, worst = null, failed = false, seen = 0;
   for (const s of SEGS) {
-    if (s.part.match(/leg|shin/) && q.thK < 0.6) continue;
-    let A = lm[s.a], B = lm[s.b];
-    if (mirrored) { A = lm[s.a + (s.side === 'L' ? 1 : -1)]; B = lm[s.b + (s.side === 'L' ? 1 : -1)]; }
-    if (!A || !B || (A.visibility ?? 1) < 0.4 || (B.visibility ?? 1) < 0.4) continue;
-    let dx = (B.x - A.x) * aspect, dy = B.y - A.y;
-    if (mirrored) dx = -dx;
+    if ((s.part === 'leg' || s.part === 'shin') && q.thK < 0.6) continue; // seated legs are foreshortened
+    const A = P(s.a), B = P(s.b);
+    const wt = 1 + Math.min(2, Math.abs(T[s.k] - NEUTRAL[s.k]) / 35) + (s.part === 'arm' || s.part === 'forearm' ? 0.3 : 0);
+    if (!vis(A) || !vis(B)) { if (wt > 1.6) failed = true; continue; }
+    seen++;
+    const dx = B.x - A.x, dy = B.y - A.y;
     const cur = (Math.atan2(s.side === 'L' ? dx : -dx, dy) * 180) / Math.PI;
-    const tgt = targetAngle(q, s);
-    let diff = ((tgt - cur + 540) % 360) - 180;
-    const sim = (1 + Math.cos(D(diff))) / 2;
-    tot += sim * s.w; wsum += s.w;
-    if (!worst || Math.abs(diff) * s.w > Math.abs(worst.diff) * worst.w) worst = { ...s, diff, cur, tgt };
+    const diff = wrap(T[s.k] - cur);
+    const sc = Math.max(0, Math.min(1, 1 - (Math.abs(diff) - 12) / 30));
+    tot += sc * wt; wsum += wt;
+    if (wt > 1.4 && Math.abs(diff) > 20) failed = true;
+    if (!worst || Math.abs(diff) * wt > Math.abs(worst.diff) * worst.wt) worst = { ...s, diff, wt };
   }
-  if (!wsum) return null;
-  const score = tot / wsum;
+  // torso lean & turn
+  const ls = P(11), rs = P(12), lh = P(23), rh = P(24);
+  if (vis(ls) && vis(rs) && vis(lh) && vis(rh)) {
+    const sx = (ls.x + rs.x) / 2, sy = (ls.y + rs.y) / 2, hx = (lh.x + rh.x) / 2, hy = (lh.y + rh.y) / 2;
+    const lean = (Math.atan2(sx - hx, hy - sy) * 180) / Math.PI, ld = lean - (q.lean || 0);
+    const lw = 1 + Math.abs(q.lean || 0) / 8;
+    const lsc = Math.max(0, Math.min(1, 1 - (Math.abs(ld) - 6) / 18));
+    tot += lsc * lw; wsum += lw;
+    if (Math.abs(q.lean || 0) > 6 && Math.abs(ld) > 12) failed = true;
+    if (!worst || Math.abs(ld) * lw > Math.abs(worst.diff) * worst.wt) worst = { part: 'lean', diff: ld, wt: lw };
+    const torso = Math.hypot(sx - hx, sy - hy) || 1, ratio = Math.abs(ls.x - rs.x) / torso, tgt = 0.73 * (1 - 0.45 * (q.turn || 0));
+    if ((q.turn || 0) > 0.3) { const tsc = Math.max(0, Math.min(1, 1 - Math.abs(ratio - tgt) / 0.3)); tot += tsc * 1.5; wsum += 1.5; if (ratio > tgt + 0.25) { failed = true; worst = { part: 'turn', diff: 1, wt: 9 }; } }
+  }
+  // head tilt from the ear line (only when the pose asks for one)
+  const e7 = P(7), e8 = P(8);
+  if (Math.abs(q.head || 0) > 5 && vis(e7) && vis(e8) && Math.hypot(e7.x - e8.x, e7.y - e8.y) > 0.01) {
+    const tilt = (Math.atan2(e7.y - e8.y, e7.x - e8.x) * 180) / Math.PI, hd = wrap(tilt - ((q.lean || 0) + q.head));
+    const hw = 1.5, hsc = Math.max(0, Math.min(1, 1 - (Math.abs(hd) - 4) / 12));
+    tot += hsc * hw; wsum += hw;
+    if (Math.abs(hd) > 8) { failed = true; if (!worst || worst.wt < 3) worst = { part: 'head', diff: hd, wt: 3 }; }
+  }
+  if (seen < 3) return { score: 0, ok: false, hint: 'Show the whole body in the frame' };
+  const score = wsum ? tot / wsum : 0;
+  const ok = score >= 0.86 && !failed;
   let hint = 'Hold it — that\'s the pose!';
-  if (score < 0.93 && worst) {
+  if (!ok && worst) {
     const where = worst.side === 'L' ? 'right' : 'left'; // person's left shows on screen right
     const up = worst.diff > 0;
     hint = {
@@ -186,7 +215,30 @@ export function matchPose(pose, lm, aspect, mirrored) {
       forearm: `${up ? 'Bend' : 'Straighten'} the elbow on the ${where}`,
       leg: `${up ? 'Move out' : 'Bring in'} the leg on the ${where}`,
       shin: `${up ? 'Bend' : 'Straighten'} the knee on the ${where}`,
-    }[worst.part];
+      lean: `Lean ${worst.diff > 0 ? 'left' : 'right'} a little`,
+      turn: 'Turn the shoulders away from the camera',
+      head: `Tilt the head ${worst.diff < 0 ? 'to the right' : 'to the left'} a little`,
+    }[worst.part] || hint;
   }
-  return { score, hint };
+  return { score, ok, hint };
+}
+// lms: all detected people; matches every figure of the pose
+export function matchPose(pose, lms, aspect, mirrored) {
+  if (!lms || !lms.length) return null;
+  const people = (Array.isArray(lms[0]) ? lms : [lms]).filter((l) => l && l.length >= 29);
+  if (!people.length) return null;
+  const figs = pose.figs.map((f) => ({ q: figure(f.p).q, dx: f.dx || 0 })).sort((a, b) => a.dx - b.dx);
+  const sx = (l) => { const x = ((l[23].x + l[24].x) / 2); return mirrored ? 1 - x : x; };
+  const ppl = people.slice().sort((a, b) => sx(a) - sx(b));
+  if (ppl.length < figs.length) {
+    const r = matchFigure(figs[Math.min(figs.length - 1, Math.floor(figs.length / 2))].q, ppl[0], aspect, mirrored);
+    return { score: r.score * (ppl.length / figs.length), ok: false, hint: `This pose needs ${figs.length} people in the frame` };
+  }
+  const use = ppl.length === figs.length ? ppl : ppl.slice(0, figs.length);
+  const res = figs.map((f, i) => matchFigure(f.q, use[i], aspect, mirrored));
+  const score = res.reduce((a, r) => a + r.score, 0) / res.length;
+  const ok = res.every((r) => r.ok);
+  const bad = res.findIndex((r) => !r.ok);
+  const who = figs.length > 1 && bad >= 0 ? ['Left person: ', 'Middle person: ', 'Right person: '][figs.length === 2 && bad === 1 ? 2 : bad] : '';
+  return { score, ok, hint: ok ? 'Hold it — that\'s the pose!' : who + res[bad].hint };
 }

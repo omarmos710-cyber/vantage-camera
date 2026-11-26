@@ -1,6 +1,5 @@
-import { initAI, perceive, classifyRegion, poseOf, personMask, aiReady } from './ai.js';
-import { analyze, compose, sceneAdvice, liveMetrics, labelSubjects } from './engine.js';
-import { Tracker } from './tracker.js';
+import { liveMetrics } from './engine.js';
+import { AI, Track } from './bridge.js';
 import { POSES, POSE_CATS, fitPose, poseThumb, matchPose } from './poses.js';
 import { Editor, LOOKS, SLIDERS, FRAMES, composeFrame } from './editor.js';
 import * as store from './store.js';
@@ -11,7 +10,7 @@ const dpr = Math.min(2, window.devicePixelRatio || 1);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 // ---------------- state ----------------
-const ASPECTS = [['3:4', 3 / 4], ['4:5', 4 / 5], ['1:1', 1], ['2:3', 2 / 3], ['9:16', 9 / 16]];
+const ASPECTS = [['3:4', 3 / 4], ['4:5', 4 / 5], ['1:1', 1], ['2:3', 2 / 3], ['9:16', 9 / 16], ['4:3', 4 / 3], ['3:2', 3 / 2], ['16:9', 16 / 9]];
 const GRIDS = ['Off', 'Rule of thirds', 'Golden ratio', 'Diagonals', 'Golden spiral', 'Center square'];
 const SET_KEY = 'vantage.settings.v1';
 const set = Object.assign({ level: true, hist: false, zebra: false, peak: false, coach: true, autoshoot: false, fullres: false, sound: true, grid: 1, aspect: 0, timer: 0 }, (() => { try { return JSON.parse(localStorage.getItem(SET_KEY)) || {}; } catch (e) { return {}; } })());
@@ -21,7 +20,9 @@ const st = {
   ar: ASPECTS[set.aspect][1], dz: 1, ev: 0, roll: null, pitch: null, steady: 1, gsign: null,
   mirror: false, box: { w: 1, h: 1 }, scan: null, target: null, tr: null, readySince: 0, pose: null, match: null, lm: null, fx: null,
 };
-const tracker = new Tracker();
+const ai = new AI(), track = new Track();
+const aiReady = () => !!ai.ready;
+const cloneImg = (d) => new ImageData(new Uint8ClampedArray(d.data), d.width, d.height);
 
 // ---------------- ui helpers ----------------
 function show(id) { for (const s of document.querySelectorAll('.screen')) s.hidden = s.id !== id; st.screen = id; }
@@ -31,11 +32,17 @@ function loader(msg) { $('#loader').hidden = !msg; $('#loader span').textContent
 function tip(text, warn = false) { const t = $('#tip'); if (t.textContent !== text) t.textContent = text; t.classList.toggle('warn', warn); }
 function pill(html, ready = false) { const p = $('#pill'); if (!html) { p.hidden = true; return; } p.hidden = false; if (p.innerHTML !== html) p.innerHTML = html; p.classList.toggle('ready', ready); }
 const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
+function ask(text, yes = 'Delete') {
+  return new Promise((res) => {
+    const m = $('#modal'); m.querySelector('p').textContent = text; m.querySelector('[data-v="1"]').textContent = yes; m.hidden = false;
+    m.onclick = (e) => { const b = e.target.closest('button'); if (!b) return; m.hidden = true; res(b.dataset.v === '1'); };
+  });
+}
 function haptic() { if (set.sound) try { navigator.vibrate?.(12); } catch (e) {} }
 
 // ---------------- camera ----------------
 const video = $('#video'), vf = $('#vf'), ov = $('#ov'), octx = ov.getContext('2d');
-let stream = null, track = null, caps = {}, lenses = { list: [], virtual: null }, hw = { mode: 'digital', zoom: 1, disp: 1 };
+let stream = null, camTrack = null, caps = {}, lenses = { list: [], virtual: null }, hw = { mode: 'digital', zoom: 1, disp: 1 };
 let facing = 'environment';
 
 function stopStream() { if (stream) for (const t of stream.getTracks()) t.stop(); stream = null; }
@@ -53,19 +60,39 @@ async function openCamera(deviceId) {
   video.srcObject = stream;
   await video.play().catch(() => {});
   for (let i = 0; i < 100 && !video.videoWidth; i++) await sleep(30);
-  track = stream.getVideoTracks()[0];
-  caps = (track.getCapabilities && track.getCapabilities()) || {};
+  camTrack = stream.getVideoTracks()[0];
+  caps = (camTrack.getCapabilities && camTrack.getCapabilities()) || {};
   st.mirror = facing === 'user';
   $('#btnTorch').hidden = !caps.torch;
   layout();
 }
+const LENS_KEY = 'vantage.lenses.v2';
 async function discoverLenses() {
   try {
     const devs = (await navigator.mediaDevices.enumerateDevices()).filter((d) => d.kind === 'videoinput');
-    const back = devs.filter((d) => !/front|user|facetime/i.test(d.label));
-    lenses.list = back.map((d) => ({ id: d.deviceId, label: d.label, kind: /ultra/i.test(d.label) ? 'ultra' : /tele/i.test(d.label) ? 'tele' : /dual|triple/i.test(d.label) ? 'virtual' : 'wide' }));
-    lenses.virtual = lenses.list.find((l) => /triple/i.test(l.label)) || lenses.list.find((l) => /dual wide/i.test(l.label)) || null;
-  } catch (e) {}
+    let cache = {}; try { cache = JSON.parse(localStorage.getItem(LENS_KEY)) || {}; } catch (e) {}
+    const need = devs.filter((d) => d.deviceId && !cache[d.deviceId]);
+    if (need.length && need.length <= 8) {
+      loader('Setting up your lenses (first time only)…');
+      const wasOpen = !!stream; stopStream();
+      for (const d of need) {
+        try {
+          const s = await navigator.mediaDevices.getUserMedia({ video: { deviceId: { exact: d.deviceId } }, audio: false });
+          const t = s.getVideoTracks()[0], c = (t.getCapabilities && t.getCapabilities()) || {}, se = (t.getSettings && t.getSettings()) || {};
+          cache[d.deviceId] = { zoom: c.zoom ? { min: c.zoom.min, max: c.zoom.max } : null, facing: se.facingMode || (c.facingMode || [])[0] || null };
+          t.stop();
+        } catch (e) { cache[d.deviceId] = { err: 1 }; }
+      }
+      try { localStorage.setItem(LENS_KEY, JSON.stringify(cache)); } catch (e) {}
+      if (wasOpen) await openCamera();
+    }
+    const isBack = (l) => (l.facing ? l.facing === 'environment' : !/front|user|facetime|avant|vorder|أمام/i.test(l.label));
+    lenses.list = devs.map((d) => ({ id: d.deviceId, label: d.label, ...(cache[d.deviceId] || {}) })).filter(isBack)
+      .map((l) => ({ ...l, kind: l.zoom && l.zoom.min <= 1.01 && l.zoom.max >= 2 ? 'virtual' : /ultra/i.test(l.label) ? 'ultra' : /tele/i.test(l.label) ? 'tele' : 'wide' }));
+    // the multi-lens "virtual" camera is the one with the widest zoom range — no label needed
+    lenses.virtual = lenses.list.filter((l) => l.kind === 'virtual').sort((a, b) => b.zoom.max - a.zoom.max)[0] || null;
+  } catch (e) { console.warn(e); }
+  loader('');
 }
 async function setupLenses() {
   hw = { mode: 'digital', zoom: 1, disp: 1 };
@@ -73,14 +100,19 @@ async function setupLenses() {
     try {
       await openCamera(lenses.virtual.id);
       if (caps.zoom && caps.zoom.min <= 1.01 && caps.zoom.max >= 2) {
-        // Multi-lens virtual camera: zoom 1 = ultra-wide (0.5×), 2 = main (1×)
+        // Multi-lens camera: zoom 1 = ultra-wide (0.5×), 2 = main (1×), higher = telephoto
         hw = { mode: 'virtual', zoom: 2, disp: 1, max: caps.zoom.max };
-        await track.applyConstraints({ advanced: [{ zoom: 2 }] }).catch(() => {});
+        await applyHw(2);
       }
     } catch (e) { console.warn('virtual lens failed', e); await openCamera(); }
   }
   buildZoomBar();
 }
+async function applyHw(z) {
+  hw.zoom = z; hw.disp = z / 2;
+  try { await streamTrack().applyConstraints({ advanced: [{ zoom: z }] }); } catch (e) { console.warn('zoom', e); }
+}
+function streamTrack() { return stream && stream.getVideoTracks()[0]; }
 function zoomOptions() {
   if (facing === 'user') return [{ d: 1 }, { d: 2, dig: true }];
   if (hw.mode === 'virtual') {
@@ -114,10 +146,9 @@ function markZoom() {
 }
 let curLens = 'wide';
 async function setZoom(o) {
-  if (st.mode === 'guide') return;
+  if (st.mode !== 'live') { toast('Finish or cancel the current shot first', 1500); return; }
   if (hw.mode === 'virtual' && !o.dig) {
-    hw.zoom = o.d * 2; hw.disp = o.d; st.dz = 1;
-    await track.applyConstraints({ advanced: [{ zoom: hw.zoom }] }).catch(() => toast('This lens is not available'));
+    st.dz = 1; await applyHw(o.d * 2);
   } else if (o.lens && o.lens !== curLens) {
     const l = lenses.list.find((x) => x.kind === o.lens);
     if (l) { await openCamera(l.id).catch(() => toast('Could not switch lens')); curLens = o.lens; hw.disp = o.d; st.dz = 1; }
@@ -138,7 +169,8 @@ function layout() {
   st.box = { w: bw, h: bh };
   ov.width = Math.round(bw * dpr); ov.height = Math.round(bh * dpr);
   $('#btnAspect span').textContent = ASPECTS[set.aspect][0];
-  $('#btnAspect rect').setAttribute('height', 16); $('#btnAspect rect').setAttribute('width', Math.round(16 * st.ar)); $('#btnAspect rect').setAttribute('x', 12 - Math.round(8 * st.ar));
+  const iw = st.ar < 1 ? 16 * st.ar : 16, ih = st.ar < 1 ? 16 : 16 / st.ar, R = $('#btnAspect rect');
+  R.setAttribute('width', iw.toFixed(1)); R.setAttribute('height', ih.toFixed(1)); R.setAttribute('x', (12 - iw / 2).toFixed(1)); R.setAttribute('y', (12 - ih / 2).toFixed(1));
   drawGrid(); positionVideo();
 }
 function positionVideo() {
@@ -214,100 +246,146 @@ function captureRegion(r) {
 }
 
 // ---------------- AI warm-up ----------------
-let aiP = null;
 function warmAI(visible) {
-  if (!aiP) aiP = initAI((m) => visible && m && loader(m)).catch((e) => { aiP = null; throw e; });
-  return aiP;
+  if (visible && !ai.ready) loader('Loading on-device AI (first time only)…');
+  return ai.init().finally(() => visible && loader(''));
 }
-
 // ---------------- scanning ----------------
+function minCropW() {
+  // keep every suggested shot sharp: at least ~760 px wide after using the best optical lens available
+  const sw = Math.min(video.videoWidth, video.videoHeight) || 1080;
+  const boost = hw.mode === 'virtual' ? Math.min(hw.max / 2, 3) / hw.disp : 1;
+  return clamp(760 / (sw * boost) * (st.ar >= 1 ? fa() : 1), 0.12, 0.6);
+}
 async function scan({ silent = false } = {}) {
   if (st.busy) return; st.busy = true;
   try {
     if (!silent) {
-      exitGuide(); st.mode = 'scanning'; st.dz = 1; positionVideo(); markZoom();
+      exitGuide(true); st.mode = 'scanning'; st.dz = 1; positionVideo();
       $('#scanFx').hidden = false; $('#btnScan').classList.add('busy'); pill('Finding your shot…'); $('#shotSheet').hidden = true;
+      // look through the widest lens so shots can go beyond your current view
+      if (hw.mode === 'virtual' && hw.zoom > 1) { st.restoreZoom = hw.zoom; await applyHw(1); await sleep(450); }
+      markZoom();
     }
-    if (!aiReady()) { if (!silent) loader('Loading on-device AI (first time only)…'); await warmAI(!silent); loader(''); }
-    const big = grab(640), small = grab(320), trackImg = imgData(grab(200, undefined, gc3));
-    const ai = await perceive(big);
-    const A = analyze(imgData(small), ai);
-    labelSubjects(A, (b) => classifyRegion(big, b));
-    const shots = compose(A, { ar: st.ar, max: 6 });
-    const advice = sceneAdvice(A, { pitch: st.pitch, roll: rollRel() });
-    st.scan = { A, shots, big, trackImg, advice, t: performance.now() };
+    await warmAI(!silent);
+    const big = imgData(grab(640)), small = imgData(grab(320)), trackImg = imgData(grab(200, undefined, gc3));
+    const view = viewRect();
+    const r = await ai.scan({ big, small, ar: st.ar, minCropW: minCropW(), sensors: { pitch: st.pitch, roll: rollRel() }, max: 6 });
+    st.scan = { ...r, trackImg, t: performance.now(), hwZoom: hw.zoom, view, thumb: silent ? null : grab(480) };
     if (silent) return;
     $('#scanFx').hidden = true;
-    if (!shots.length) { st.mode = 'live'; pill(''); toast('No clear subject — step back or point at something interesting.'); return; }
-    st.mode = 'pick'; pill(`${esc(cap(A.sceneType))} · ${shots.length} shots found`);
+    if (!r.shots.length && !r.moves.length) { exitGuide(); toast('No clear subject — step back or point at something interesting.'); return; }
+    st.mode = 'pick'; pill(`${esc(SCENE_NAMES[r.sceneType] || 'Scene')} · ${r.shots.length} shots${r.moves.length ? ' · ' + r.moves.length + ' moves' : ''}`);
     renderShotSheet();
     $('#btnScan').hidden = true; $('#btnCancel').hidden = false;
   } catch (e) {
-    console.error(e); toast('Scan failed: ' + (e.message || e)); st.mode = 'live'; pill(''); $('#scanFx').hidden = true; loader('');
+    console.error(e); toast('Scan failed: ' + (e.message || e)); exitGuide(); $('#scanFx').hidden = true; loader('');
   } finally { st.busy = false; $('#btnScan').classList.remove('busy'); }
 }
 const cap = (s) => s.charAt(0).toUpperCase() + s.slice(1);
 const SCENE_NAMES = { interior: 'Interior', architecture: 'Architecture', food: 'Food', portrait: 'People', landscape: 'Landscape', street: 'Street', animal: 'Animal', night: 'Night', still: 'Still life' };
+const ARROWS = { left: 'M15 6l-6 6 6 6', right: 'M9 6l6 6-6 6', up: 'M6 15l6-6 6 6', down: 'M6 9l6 6 6-6', back: 'M12 19V5M6 11l6-6 6 6', forward: 'M12 5v14M6 13l6 6 6-6', around: 'M4 12a8 8 0 1 0 3-6.3M4 4v4h4' };
 function renderShotSheet() {
-  const { shots, big, advice, A } = st.scan;
-  $('#sceneTag').textContent = `${SCENE_NAMES[A.sceneType] || 'Scene'} · ${A.indoor ? 'indoor' : 'outdoor'}`;
+  const { shots, thumb, advice, moves, sceneType, indoor } = st.scan;
+  $('#sceneTag').textContent = `${SCENE_NAMES[sceneType] || 'Scene'} · ${indoor ? 'indoor' : 'outdoor'}`;
   const list = $('#shotList'); list.innerHTML = '';
+  for (const m of moves.filter((m) => m.pri >= 0.6).slice(0, 2)) {
+    const b = document.createElement('button'); b.className = 'shot move';
+    b.innerHTML = `<i><svg viewBox="0 0 24 24"><path d="${ARROWS[m.icon] || ARROWS.around}"/></svg></i><div><b>Move first</b><small>${esc(m.text)}</small></div>`;
+    b.onclick = () => startMove(m);
+    list.appendChild(b);
+  }
   shots.forEach((s, i) => {
     const b = document.createElement('button'); b.className = 'shot';
-    const c = document.createElement('canvas'); const cw = 360, ch = Math.round(cw / st.ar);
+    const c = document.createElement('canvas'); const cw = 300, ch = Math.round(cw / st.ar);
     c.width = cw; c.height = ch; c.style.aspectRatio = `${st.ar}`;
-    let cx = c.getContext('2d'); if (st.mirror) { cx.translate(cw, 0); cx.scale(-1, 1); }
-    cx.drawImage(big, s.crop.x * big.width, s.crop.y * big.height, s.crop.w * big.width, s.crop.h * big.height, 0, 0, cw, ch);
+    const cx = c.getContext('2d'); if (st.mirror) { cx.translate(cw, 0); cx.scale(-1, 1); }
+    cx.drawImage(thumb, s.crop.x * thumb.width, s.crop.y * thumb.height, s.crop.w * thumb.width, s.crop.h * thumb.height, 0, 0, cw, ch);
     const pct = Math.round(clamp(s.final, 0, 1) * 100);
+    const outside = s.crop.x < st.scan.view.x - 0.01 || s.crop.y < st.scan.view.y - 0.01 || s.crop.x + s.crop.w > st.scan.view.x + st.scan.view.w + 0.01;
     b.appendChild(c);
     const d = document.createElement('div');
-    d.innerHTML = `<b>${i + 1}. ${esc(s.title)}</b><small>${esc(s.tip)}</small><div class="meter"><i style="width:${pct}%"></i></div>`;
+    d.innerHTML = `<b>${i + 1}. ${esc(s.title)}</b><small>${esc(s.tip)}${outside ? ' (wider than your view — uses 0.5×)' : ''}</small><div class="meter"><i style="width:${pct}%"></i></div>`;
     b.appendChild(d);
     b.onclick = () => startGuide(i);
     list.appendChild(b);
   });
-  $('#adviceList').innerHTML = advice.map((a) => `<p>${esc(a.text)}</p>`).join('');
+  const rest = [...moves.filter((m) => m.pri < 0.6).map((m) => m.text), ...advice.map((a) => a.text)];
+  $('#adviceList').innerHTML = rest.slice(0, 4).map((t) => `<p>${esc(t)}</p>`).join('');
   $('#shotSheet').hidden = false;
 }
-
+function startMove(m) {
+  st.mode = 'move'; st.move = m; $('#shotSheet').hidden = true;
+  pill(`Move<b>${esc(m.icon === 'back' ? 'step back' : m.icon === 'forward' ? 'go closer' : m.icon === 'down' ? 'go lower' : m.icon === 'up' ? 'tilt up' : m.icon)}</b>`);
+  tip(m.text + ' Then tap ✦ to re-scan.', true);
+  $('#btnScan').hidden = false; $('#btnCancel').hidden = false;
+}
 // ---------------- guidance ----------------
-function startGuide(i) {
+async function startGuide(i) {
   const s = st.scan.shots[i];
+  let start = { ...s.crop };
+  $('#shotSheet').hidden = true;
+  if (hw.mode === 'virtual') {
+    // switch to the longest optical lens that still contains the whole shot → sharper capture
+    const b = baseView(), need = hw.disp * (b.w / s.crop.w);
+    const stops = [0.5, 1, 2, 3, 5].filter((d) => d * 2 <= hw.max + 0.01);
+    let pick = hw.disp; for (const d of stops) if (d <= need * 0.95 && d > pick) pick = d;
+    if (pick !== hw.disp) {
+      const zr = pick / hw.disp;
+      start = { x: (s.crop.x - 0.5) * zr + 0.5, y: (s.crop.y - 0.5) * zr + 0.5, w: s.crop.w * zr, h: s.crop.h * zr };
+      pill('Switching lens…'); await applyHw(pick * 2); await sleep(450); markZoom();
+    }
+  }
+  st.restoreZoom = null;
   st.target = s; st.mode = 'guide';
-  tracker.init(st.scan.trackImg, s.crop);
-  st.tr = { region: { ...s.crop }, conf: 1, lost: false };
-  $('#shotSheet').hidden = true; $('#btnScan').hidden = true; $('#btnCancel').hidden = false;
+  // small shots get a sharper tracking image (≈40 px across the shot)
+  st.trackRes = 200;
+  let initImg = cloneImg(st.scan.trackImg);
+  const want = Math.round(clamp(40 / start.w, 200, 400));
+  if (want > 220) { st.trackRes = want; if (hw.zoom === st.scan.hwZoom) initImg = imgData(grab(want, undefined, gc3)); }
+  await track.init(initImg, s.crop, start);
+  st.tr = { region: { ...start }, conf: 1, trusted: true, lost: false };
+  $('#btnScan').hidden = true; $('#btnCancel').hidden = false;
   tip(s.tip);
 }
-function exitGuide() {
-  st.mode = 'live'; st.target = null; st.tr = null; st.readySince = 0;
+function exitGuide(keepZoom) {
+  st.mode = 'live'; st.target = null; st.tr = null; st.readySince = 0; st.move = null; st.dzT = null;
   $('#btnShutter').classList.remove('ready'); $('#btnScan').hidden = false; $('#btnCancel').hidden = true; $('#shotSheet').hidden = true;
+  if (!keepZoom && st.restoreZoom && hw.mode === 'virtual') { applyHw(st.restoreZoom).then(markZoom); }
+  st.restoreZoom = null;
   st.dz = 1; positionVideo(); markZoom(); pill('');
 }
-function trackStep() {
-  const res = tracker.update(imgData(grab(200, undefined, gc3)), 1);
-  st.tr = res;
+let trackBusy = false;
+async function trackStep() {
+  if (trackBusy) return; trackBusy = true;
+  try {
+    const res = await track.update(imgData(grab(st.trackRes || 200, undefined, gc3)), 1);
+    if (st.mode !== 'guide') return;
+    st.tr = res;
+    guideStatus(res);
+  } catch (e) { console.warn(e); } finally { trackBusy = false; }
+}
+function guideStatus(res) {
   const r = res.region, b = baseView();
-  // auto-zoom: fill the view with the shot while keeping it visible
   const rcx = r.x + r.w / 2, rcy = r.y + r.h / 2;
   const desired = b.w / r.w;
   const maxX = b.w / (2 * Math.abs(rcx - 0.5) + r.w), maxY = b.h / (2 * Math.abs(rcy - 0.5) + r.h);
-  const zt = clamp(Math.min(desired, maxX, maxY) * 0.985, 1, 10);
-  st.dzT = res.lost ? 1 : zt;
-  // status
+  st.dzT = res.lost ? 1 : clamp(Math.min(desired, maxX, maxY) * 0.985, 1, 10);
   const vr = viewRect();
   let ndx = (rcx - (vr.x + vr.w / 2)) / vr.w, ndy = (rcy - (vr.y + vr.h / 2)) / vr.h;
   if (st.mirror) ndx = -ndx;
   const rr = rollRel();
   let status, ready = false;
   if (res.lost) status = 'Lost it — point back at the scene';
-  else if (r.w > b.w * 1.03) status = 'Step back a little';
+  else if (!res.trusted) status = 'Finding the shot…';
+  else if (r.w > b.w * 1.03) status = hw.mode === 'virtual' && hw.zoom > 1 ? 'Too tight — tap .5×' : 'Step back a little';
   else if (Math.abs(ndx) > 0.05 || Math.abs(ndy) > 0.05) {
     const h = Math.abs(ndx) > 0.05 ? (ndx > 0 ? 'right' : 'left') : '', v = Math.abs(ndy) > 0.05 ? (ndy > 0 ? 'down' : 'up') : '';
     status = 'Aim ' + [v, h].filter(Boolean).join(' & ');
   } else if (Math.abs(st.dz - desired) / desired > 0.07 && desired <= 10) status = 'Hold — framing…';
   else if (rr != null && Math.abs(rr) > 2 && set.level) status = `Level it (${rr > 0 ? '↺' : '↻'} ${Math.abs(rr).toFixed(0)}°)`;
   else if (st.steady > 25) status = 'Hold steady';
+  else if (res.weak) { status = 'Ready (low-detail area)'; ready = true; }
   else { status = 'Ready'; ready = true; }
   pill(`${esc(st.target.title)}<b>${esc(status)}</b>`, ready);
   $('#btnShutter').classList.toggle('ready', ready);
@@ -337,22 +415,21 @@ let poseBusy = false;
 async function poseStep() {
   if (poseBusy || !st.pose) return; poseBusy = true;
   try {
-    const c = grab(256, viewRect(), gc2);
-    const lms = await poseOf(c);
-    st.lm = lms[0] || null;
-    const m = st.lm ? matchPose(st.pose, st.lm, c.width / c.height, st.mirror) : null;
+    const d = imgData(grab(256, viewRect(), gc2)), aspect = d.width / d.height;
+    const lms = await ai.pose(d);
+    st.lm = lms[0] || null; st.lms = lms;
+    const m = lms.length ? matchPose(st.pose, lms, aspect, st.mirror) : null;
     st.match = m;
     if (m) {
       const pct = Math.round(m.score * 100);
-      pill(`${esc(st.pose.name)}<b>${pct}%</b>`, pct >= 90);
-      tip(pct >= 90 ? 'Hold it — that\'s the pose!' : m.hint);
-      if (pct >= 90 && set.autoshoot) { if (!st.readySince) st.readySince = performance.now(); else if (performance.now() - st.readySince > 800) { st.readySince = Infinity; capture(); } }
-      else if (pct < 90) st.readySince = 0;
+      pill(`${esc(st.pose.name)}<b>${m.ok ? '✓ ' : ''}${pct}%</b>`, m.ok);
+      tip(m.hint, !m.ok && pct < 60);
+      if (m.ok && set.autoshoot) { if (!st.readySince) st.readySince = performance.now(); else if (performance.now() - st.readySince > 800) { st.readySince = Infinity; capture(); } }
+      else if (!m.ok) st.readySince = 0;
     } else { pill(esc(st.pose.name)); tip(st.pose.tip + ' (step into the frame)'); }
   } catch (e) { console.warn(e); }
   poseBusy = false;
 }
-
 // ---------------- live metrics / overlays ----------------
 const fxc = document.createElement('canvas'), hist = $('#hist');
 function liveStep() {
@@ -387,18 +464,19 @@ function liveStep() {
 }
 function coachTip(m) {
   const rr = rollRel();
-  const scene = st.scan && performance.now() - st.scan.t < 20000 ? st.scan.A.sceneType : null;
+  const scene = st.scan && performance.now() - st.scan.t < 20000 ? st.scan.sceneType : null;
   if (rr != null && set.level && Math.abs(rr) > 3) return tip(`Tilted ${Math.abs(rr).toFixed(0)}° — level the phone`, true);
   if (st.pitch != null && (scene === 'interior' || scene === 'architecture') && Math.abs(st.pitch) > 7) return tip(`Phone tipped ${st.pitch > 0 ? 'up' : 'down'} ${Math.abs(st.pitch).toFixed(0)}° — hold it vertical so walls stay straight`, true);
   if (m.clipHi > 0.08) return tip('Highlights are blowing out — swipe down to lower exposure', true);
   if (m.mean < 32) return tip('Low light — hold steady or use the timer', true);
-  if (st.cam === 'coach' && st.scan && st.scan.shots[0]) return tip(`Best here: ${st.scan.shots[0].title} — tap ✦ to be guided`);
-  tip(st.scan && st.scan.advice[0] && performance.now() - st.scan.t < 20000 ? st.scan.advice[st.scan.advice.length - 1].text : 'Tap ✦ and I\'ll find the best shot in this scene');
+  if (st.cam === 'coach' && st.scan && st.scan.moves && st.scan.moves[0] && st.scan.moves[0].pri >= 0.7) return tip(st.scan.moves[0].text, true);
+  if (st.cam === 'coach' && st.scan && st.scan.shots[0]) return tip(`Best here: ${st.scan.shots[0].title} — tap the box to be guided`);
+  tip(st.scan && st.scan.advice && st.scan.advice[0] && performance.now() - st.scan.t < 20000 ? st.scan.advice[st.scan.advice.length - 1].text : 'Tap ✦ and I\'ll find the best shot in this scene');
 }
 // coach mode: quiet background scans when the phone is steady
 let lastCoach = 0;
 async function coachStep(t) {
-  if (st.cam !== 'coach' || st.mode !== 'live' || st.busy || t - lastCoach < 3500 || st.steady > 30) return;
+  if (st.cam !== 'coach' || st.mode !== 'live' || st.busy || !aiReady() || t - lastCoach < 3000 || st.steady > 30) return;
   lastCoach = t;
   await scan({ silent: true });
 }
@@ -457,11 +535,11 @@ function draw() {
     const sc = st.match ? st.match.score : 0;
     const col = sc >= 0.9 ? 'rgba(124,224,163,.7)' : 'rgba(255,255,255,.45)', fill = sc >= 0.9 ? 'rgba(124,224,163,.22)' : 'rgba(255,255,255,.14)';
     for (const k of fitPose(st.pose, box)) drawFig(k, col, fill);
-    if (st.lm) {
+    for (const lm of st.lms || []) {
       octx.strokeStyle = 'rgba(240,199,94,.9)'; octx.lineWidth = 2.5; octx.lineCap = 'round';
-      const P = (i) => { let x = st.lm[i].x; if (st.mirror) x = 1 - x; return [x * W, st.lm[i].y * H]; };
+      const P = (i) => { let x = lm[i].x; if (st.mirror) x = 1 - x; return [x * W, lm[i].y * H]; };
       for (const [a, b] of [[11, 12], [11, 13], [13, 15], [12, 14], [14, 16], [11, 23], [12, 24], [23, 24], [23, 25], [25, 27], [24, 26], [26, 28]]) {
-        if ((st.lm[a].visibility ?? 1) < 0.4 || (st.lm[b].visibility ?? 1) < 0.4) continue;
+        if ((lm[a].visibility ?? 1) < 0.4 || (lm[b].visibility ?? 1) < 0.4) continue;
         octx.beginPath(); octx.moveTo(...P(a)); octx.lineTo(...P(b)); octx.stroke();
       }
     }
@@ -475,6 +553,12 @@ function draw() {
   const ev = $('#ev'); ev.hidden = !st.ev; if (st.ev) ev.textContent = (st.ev > 0 ? '+' : '') + st.ev.toFixed(1) + ' EV';
 }
 
+function moveCheck() {
+  const m = st.move, p = st.pitch;
+  if (p == null) return;
+  if (m.check === 'vertical') { const ok = Math.abs(p) < 2; pill(ok ? 'Straight ✓<b>tap ✦ to re-scan</b>' : `Tilt ${p > 0 ? 'down' : 'up'}<b>${Math.abs(p).toFixed(0)}°</b>`, ok); }
+  if (m.check === 'overhead') { const ok = p < -75; pill(ok ? 'Overhead ✓<b>tap ✦ or shoot</b>' : `Point down<b>${Math.round(90 + p)}° to go</b>`, ok); }
+}
 // ---------------- main loop ----------------
 let tLive = 0, tTrack = 0, tPose = 0;
 function loop(t) {
@@ -482,6 +566,7 @@ function loop(t) {
   if (st.screen !== 'cam' || !video.videoWidth) return;
   if (st.mode === 'guide' && t - tTrack > 75) { tTrack = t; trackStep(); }
   if (st.mode === 'guide') autoZoomStep();
+  if (st.mode === 'move' && st.move && st.move.check && t - tLive > 140) moveCheck();
   if (st.cam === 'pose' && t - tPose > 200 && aiReady()) { tPose = t; poseStep(); }
   if (t - tLive > 150) { tLive = t; liveStep(); coachStep(t); }
   draw();
@@ -501,10 +586,13 @@ async function capture() {
     const c = captureRegion(region);
     const ev = caps.exposureCompensation ? 0 : st.ev;
     exitGuide();
-    openEditor(c, { exposure: ev });
+    let recId = null;
+    try { const blob = await new Promise((r) => c.toBlob(r, 'image/jpeg', 0.94)); recId = await store.add({ blob, thumb: scaledThumb(c), t: Date.now(), w: c.width, h: c.height }); $('#lastThumb').src = scaledThumb(c); } catch (e) { console.warn('autosave failed', e); }
+    openEditor(c, { exposure: ev, recId, saved: false });
   } finally { st.capturing = false; }
 }
 
+function scaledThumb(c) { const k = 300 / Math.max(c.width, c.height), t = document.createElement('canvas'); t.width = Math.round(c.width * k); t.height = Math.round(c.height * k); t.getContext('2d').drawImage(c, 0, 0, t.width, t.height); return t.toDataURL('image/jpeg', 0.8); }
 // ---------------- gestures on viewfinder ----------------
 const ptrs = new Map(); let g0 = null;
 vf.addEventListener('pointerdown', (e) => { vf.setPointerCapture(e.pointerId); ptrs.set(e.pointerId, { x: e.clientX, y: e.clientY, sx: e.clientX, sy: e.clientY }); g0 = { dz: st.dz, ev: st.ev, d: ptrDist(), moved: false }; });
@@ -527,14 +615,14 @@ vf.addEventListener('pointerup', (e) => {
   if (st.cam === 'coach' && st.mode === 'live' && st.scan?.shots[0]) { const q = rectB(st.scan.shots[0].crop); if (bx >= q.x && bx <= q.x + q.w && by >= q.y && by <= q.y + q.h) return startGuide(0); }
   st.focus = { x: bx, y: by, t: performance.now() };
   const [fx, fy] = b2f(bx, by);
-  if (caps.pointsOfInterest || caps.focusMode) track.applyConstraints({ advanced: [{ pointsOfInterest: [{ x: fx, y: fy }], focusMode: 'single-shot', exposureMode: 'continuous' }] }).catch(() => {});
+  if (caps.pointsOfInterest || caps.focusMode) camTrack.applyConstraints({ advanced: [{ pointsOfInterest: [{ x: fx, y: fy }], focusMode: 'single-shot', exposureMode: 'continuous' }] }).catch(() => {});
 });
 vf.addEventListener('pointercancel', (e) => ptrs.delete(e.pointerId));
 function ptrDist() { const a = [...ptrs.values()]; return a.length === 2 ? Math.hypot(a[0].x - a[1].x, a[0].y - a[1].y) : 0; }
 let evT;
 function applyEV() {
   positionVideo();
-  if (caps.exposureCompensation) { clearTimeout(evT); evT = setTimeout(() => track.applyConstraints({ advanced: [{ exposureCompensation: clamp(st.ev, caps.exposureCompensation.min, caps.exposureCompensation.max) }] }).catch(() => {}), 60); }
+  if (caps.exposureCompensation) { clearTimeout(evT); evT = setTimeout(() => camTrack.applyConstraints({ advanced: [{ exposureCompensation: clamp(st.ev, caps.exposureCompensation.min, caps.exposureCompensation.max) }] }).catch(() => {}), 60); }
 }
 
 // ---------------- camera controls ----------------
@@ -544,7 +632,7 @@ $('#btnStart').onclick = async () => {
   try {
     loader('Starting camera…');
     await openCamera(); show('cam'); layout();
-    await discoverLenses(); await setupLenses(); layout();
+    await discoverLenses(); await setupLenses(); if (!stream) await openCamera(); layout();
     loader('');
     warmAI(false).catch((e) => console.warn(e));
     refreshThumb();
@@ -552,10 +640,10 @@ $('#btnStart').onclick = async () => {
 };
 $('#btnShutter').onclick = () => capture();
 $('#btnScan').onclick = () => scan();
-$('#btnCancel').onclick = () => { exitGuide(); st.scan && st.mode !== 'live' ? 0 : 0; };
+$('#btnCancel').onclick = () => exitGuide();
 $('#btnAspect').onclick = () => { set.aspect = (set.aspect + 1) % ASPECTS.length; st.ar = ASPECTS[set.aspect][1]; saveSet(); exitGuide(); layout(); toast(ASPECTS[set.aspect][0], 900); };
 $('#btnGrid').onclick = () => { set.grid = (set.grid + 1) % GRIDS.length; saveSet(); drawGrid(); toast(GRIDS[set.grid], 900); };
-$('#btnTorch').onclick = async () => { st.torch = !st.torch; $('#btnTorch').classList.toggle('on', st.torch); await track.applyConstraints({ advanced: [{ torch: st.torch }] }).catch(() => toast('Torch not available')); };
+$('#btnTorch').onclick = async () => { st.torch = !st.torch; $('#btnTorch').classList.toggle('on', st.torch); await camTrack.applyConstraints({ advanced: [{ torch: st.torch }] }).catch(() => toast('Torch not available')); };
 $('#btnTimer').onclick = () => { set.timer = set.timer === 0 ? 3 : set.timer === 3 ? 10 : 0; saveSet(); $('#btnTimer em').textContent = set.timer ? set.timer + 's' : ''; $('#btnTimer').classList.toggle('on', !!set.timer); };
 $('#btnFlip').onclick = async () => { facing = facing === 'environment' ? 'user' : 'environment'; exitGuide(); curLens = 'wide'; try { if (facing === 'user') { await openCamera(); hw = { mode: 'digital', zoom: 1, disp: 1 }; buildZoomBar(); } else { await setupLenses(); if (hw.mode !== 'virtual') await openCamera(); } } catch (e) { toast('Could not switch camera'); } };
 $('#btnTools').onclick = () => { const s = $('#toolSheet'); s.hidden = !s.hidden; };
@@ -576,44 +664,54 @@ document.addEventListener('click', (e) => { // close sheets when tapping outside
 }, true);
 $('#btnTimer em').textContent = set.timer ? set.timer + 's' : ''; $('#btnTimer').classList.toggle('on', !!set.timer);
 window.addEventListener('resize', () => { if (st.screen === 'cam') layout(); });
-document.addEventListener('visibilitychange', () => { if (!document.hidden && st.screen === 'cam' && (!stream || stream.getVideoTracks()[0]?.readyState === 'ended')) openCamera(hw.mode === 'virtual' ? lenses.virtual?.id : undefined).catch(() => {}); });
+document.addEventListener('visibilitychange', async () => {
+  if (document.hidden || st.screen !== 'cam') return;
+  if (!stream || stream.getVideoTracks()[0]?.readyState === 'ended') {
+    try { await openCamera(hw.mode === 'virtual' ? lenses.virtual?.id : undefined); if (hw.mode === 'virtual') await applyHw(hw.zoom); markZoom(); } catch (e) {}
+  }
+});
 
 // ---------------- editor ----------------
 let ed = null, E = null;
 const edCanvas = $('#edCanvas'), glc = document.createElement('canvas');
-function openEditor(canvas, init = {}) {
+async function openEditor(canvas, init = {}) {
   show('edit');
   if (!ed) ed = new Editor(glc);
-  E = { orig: canvas, params: { ...init }, look: 'Natural', frame: 'None', caption: '', hist: [], fut: [], tab: 'looks', rec: null, crop: null };
+  E = { orig: canvas, ev: init.exposure || 0, params: {}, look: 'Natural', frame: 'None', caption: '', hist: [], fut: [], tab: init.tab || 'looks', rec: null, crop: null, recId: init.recId ?? null, saved: !!init.saved };
   ed.setImage(canvas);
+  for (const x of $('#edTabs').children) x.classList.toggle('on', x.dataset.tab === E.tab);
   renderPreview(); renderTab(E.tab);
 }
+const P_ = () => ({ ...E.params, exposure: (E.params.exposure || 0) + E.ev }); // capture EV is kept separately from looks
 function previewSize() {
   const s = $('#edStage').getBoundingClientRect();
   const k = Math.min((s.width - 28) / ed.w, (s.height - 16) / ed.h);
-  return { w: Math.max(1, Math.round(ed.w * k * dpr)), h: Math.max(1, Math.round(ed.h * k * dpr)), cw: ed.w * k, ch: ed.h * k };
+  return { w: Math.max(1, Math.round(ed.w * k * dpr)), h: Math.max(1, Math.round(ed.h * k * dpr)) };
+}
+function showOut(out) {
+  edCanvas.width = out.width; edCanvas.height = out.height;
+  edCanvas.getContext('2d').drawImage(out, 0, 0);
+  const s = $('#edStage').getBoundingClientRect(), fit = Math.min((s.width - 28) / out.width, (s.height - 16) / out.height);
+  edCanvas.style.width = out.width * fit + 'px'; edCanvas.style.height = out.height * fit + 'px';
 }
 let rq = 0;
 function renderPreview() {
   cancelAnimationFrame(rq);
-  rq = requestAnimationFrame(() => {
-    const p = previewSize();
-    ed.render(E.params, p.w, p.h);
-    const out = E.frame === 'None' ? glc : composeFrame(glc, E.frame, E.caption);
-    edCanvas.width = out.width; edCanvas.height = out.height;
-    edCanvas.getContext('2d').drawImage(out, 0, 0);
-    const k = Math.min(p.cw / glc.width * out.width, 1e9) / out.width;
-    const s = $('#edStage').getBoundingClientRect(), fit = Math.min((s.width - 28) / out.width, (s.height - 16) / out.height);
-    edCanvas.style.width = out.width * fit + 'px'; edCanvas.style.height = out.height * fit + 'px';
-  });
+  rq = requestAnimationFrame(() => { const p = previewSize(); ed.render(P_(), p.w, p.h); showOut(E.frame === 'None' ? glc : composeFrame(glc, E.frame, E.caption)); });
 }
-function pushHist() { E.hist.push(JSON.stringify({ p: E.params, l: E.look, f: E.frame })); if (E.hist.length > 60) E.hist.shift(); E.fut = []; }
-function restore(s) { const o = JSON.parse(s); E.params = o.p; E.look = o.l; E.frame = o.f; renderPreview(); renderTab(E.tab); }
-$('#edUndo').onclick = () => { if (!E.hist.length) return; E.fut.push(JSON.stringify({ p: E.params, l: E.look, f: E.frame })); restore(E.hist.pop()); };
-$('#edRedo').onclick = () => { if (!E.fut.length) return; E.hist.push(JSON.stringify({ p: E.params, l: E.look, f: E.frame })); restore(E.fut.pop()); };
+const snap = () => JSON.stringify({ p: E.params, l: E.look, f: E.frame, c: E.crop });
+function pushHist() { E.hist.push(snap()); if (E.hist.length > 60) E.hist.shift(); E.fut = []; }
+function restore(str) {
+  const o = JSON.parse(str), cropChanged = JSON.stringify(o.c) !== JSON.stringify(E.crop);
+  E.params = o.p; E.look = o.l; E.frame = o.f; E.crop = o.c;
+  if (cropChanged) applyCrop(false); else renderPreview();
+  renderTab(E.tab);
+}
+$('#edUndo').onclick = () => { if (!E.hist.length) return; E.fut.push(snap()); restore(E.hist.pop()); };
+$('#edRedo').onclick = () => { if (!E.fut.length) return; E.hist.push(snap()); restore(E.fut.pop()); };
 $('#edTabs').onclick = (e) => { const b = e.target.closest('button'); if (!b) return; for (const x of $('#edTabs').children) x.classList.toggle('on', x === b); renderTab(b.dataset.tab); };
-// press & hold to compare with original
-edCanvas.addEventListener('pointerdown', () => { $('#cmp').hidden = false; ed.render({}, glc.width, glc.height); const x = edCanvas.getContext('2d'); edCanvas.width = glc.width; edCanvas.height = glc.height; x.drawImage(glc, 0, 0); });
+// press & hold to compare with the original (same frame, same size)
+edCanvas.addEventListener('pointerdown', () => { $('#cmp').hidden = false; const p = previewSize(); ed.render({ rot: E.params.rot || 0 }, p.w, p.h); showOut(E.frame === 'None' ? glc : composeFrame(glc, E.frame, E.caption)); });
 for (const ev of ['pointerup', 'pointercancel', 'pointerleave']) edCanvas.addEventListener(ev, () => { if (!$('#cmp').hidden) { $('#cmp').hidden = true; renderPreview(); } });
 
 let activeAdj = 'exposure';
@@ -623,17 +721,19 @@ function renderTab(tab) {
   if (tab === 'looks') {
     P.innerHTML = '<div class="looks" id="looks"></div>';
     const box = $('#looks');
-    const tw = 66 * dpr, th = Math.round(tw * ed.h / ed.w);
+    const tw = 66 * dpr, th = Math.max(1, Math.round(tw * ed.h / ed.w));
+    const auto = ed.auto();
     for (const [name, prm] of LOOKS) {
       const b = document.createElement('button'); if (E.look === name) b.className = 'on';
-      ed.render(prm || ed.auto(), Math.round(tw), Math.max(1, Math.round(th)));
+      const lp = prm || auto;
+      ed.render({ ...lp, exposure: (lp.exposure || 0) + E.ev }, Math.round(tw), th);
       b.innerHTML = `<img src="${glc.toDataURL('image/jpeg', 0.7)}" alt=""><span>${name}</span>`;
-      b.onclick = () => { pushHist(); E.look = name; const base = { exposure: E.params.exposure || 0, rot: E.params.rot || 0, blur: E.params.blur || 0 }; E.params = { ...(prm || ed.auto()), ...base, ...(prm ? {} : {}) }; if (!prm) Object.assign(E.params, ed.auto()); renderPreview(); for (const x of box.children) x.classList.toggle('on', x === b); };
+      b.onclick = () => { pushHist(); E.look = name; E.params = { ...(prm || auto), rot: E.params.rot || 0, blur: E.params.blur || 0 }; renderPreview(); for (const x of box.children) x.classList.toggle('on', x === b); };
       box.appendChild(b);
     }
     renderPreview();
   } else if (tab === 'adjust') {
-    P.innerHTML = `<div class="chips" id="adjChips">${SLIDERS.map(([k, n]) => `<button data-k="${k}" class="${k === activeAdj ? 'on' : ''}">${n}</button>`).join('')}</div><div class="adj"><div class="row"><input type="range" id="adjR" step="0.01"><output id="adjO"></output></div>${'<button id="lvlBtn" class="ghost" style="margin-top:6px">Auto-level horizon</button>'}</div>`;
+    P.innerHTML = `<div class="chips" id="adjChips">${SLIDERS.map(([k, n]) => `<button data-k="${k}" class="${k === activeAdj ? 'on' : ''}">${n}</button>`).join('')}</div><div class="adj"><div class="row"><input type="range" id="adjR" step="0.01"><output id="adjO"></output></div><button id="lvlBtn" class="ghost" style="margin-top:6px">Auto-level horizon</button></div>`;
     const sync = () => {
       const [k, , mn, mx] = SLIDERS.find((s) => s[0] === activeAdj);
       const r = $('#adjR'); r.min = mn; r.max = mx; r.value = E.params[k] || 0;
@@ -660,66 +760,56 @@ function renderTab(tab) {
   }
 }
 const fmt = (k, v) => (k === 'rot' ? (v * 180 / Math.PI).toFixed(1) + '°' : k === 'exposure' ? (v > 0 ? '+' : '') + v.toFixed(1) : Math.round(v * 100));
+function scaled(src, L) { const k = L / Math.max(src.width, src.height), c = document.createElement('canvas'); c.width = Math.max(1, Math.round(src.width * k)); c.height = Math.max(1, Math.round(src.height * k)); c.getContext('2d').drawImage(src, 0, 0, c.width, c.height); return c; }
 async function makeMask() {
   try {
     $('#edBusy').hidden = false;
-    const c = document.createElement('canvas'), k = 512 / Math.max(ed.w, ed.h); c.width = Math.round(ed.w * k); c.height = Math.round(ed.h * k);
-    c.getContext('2d').drawImage(ed.src, 0, 0, c.width, c.height);
-    const m = await personMask(c);
+    await warmAI(true);
+    const m = await ai.mask(imgData(scaled(ed.src, 512)));
     let s = 0; if (m) for (const v of m.data) s += v;
     if (!m || s / m.data.length < 0.02) toast('Portrait blur works when there is a person in the photo.');
     else ed.setMask(m);
   } catch (e) { toast('Portrait blur unavailable'); }
   $('#edBusy').hidden = true;
 }
-async function analyzePhoto(src) {
-  await warmAI(true); loader('');
-  const mk = (L) => { const k = L / Math.max(src.width, src.height), c = document.createElement('canvas'); c.width = Math.round(src.width * k); c.height = Math.round(src.height * k); c.getContext('2d').drawImage(src, 0, 0, c.width, c.height); return c; };
-  const big = mk(640), small = mk(320);
-  const ai = await perceive(big);
-  const A = analyze(imgData(small), ai);
-  labelSubjects(A, (b) => classifyRegion(big, b));
-  return { A, big };
+async function analyzePhoto(src, ars) {
+  await warmAI(true);
+  return ai.scan({ big: imgData(scaled(src, 640)), small: imgData(scaled(src, 320)), ars, max: 8, minCropW: clamp(700 / Math.min(src.width, src.height), 0.15, 0.7), sensors: {} });
 }
 async function recompose() {
   const P = $('#edPanel');
   try {
     if (!E.rec) {
       $('#edBusy').hidden = false;
-      const { A, big } = await analyzePhoto(E.orig);
       const pa = E.orig.width / E.orig.height;
-      const ars = [...new Set([pa < 1 ? 3 / 4 : 4 / 3, 4 / 5, 1, pa < 1 ? 9 / 16 : 16 / 9])];
-      let shots = [];
-      for (const ar of ars) shots.push(...compose(A, { ar, max: 4 }).map((s) => ({ ...s, ar })));
-      shots.sort((a, b) => b.final - a.final);
-      const out = [];
-      for (const s of shots) { if (out.some((o) => Math.abs(o.crop.x - s.crop.x) < 0.04 && Math.abs(o.crop.y - s.crop.y) < 0.04 && Math.abs(o.crop.w - s.crop.w) < 0.05)) continue; out.push(s); if (out.length >= 8) break; }
-      E.rec = { shots: out, A, big, advice: sceneAdvice(A, {}) };
+      const r = await analyzePhoto(E.orig, [pa < 1 ? 3 / 4 : 4 / 3, 4 / 5, 1, pa < 1 ? 9 / 16 : 16 / 9]);
+      E.rec = { ...r, big: scaled(E.orig, 480) };
       $('#edBusy').hidden = true;
     }
     if (E.tab !== 'recompose') return;
-    const { shots, big, advice, A } = E.rec;
-    P.innerHTML = `<div class="looks" id="recList"></div><p class="rec" style="margin-top:8px">${esc(advice.slice(-1)[0]?.text || '')}${A.tilt && Math.abs(A.tilt.deg) > 0.7 && A.tilt.conf > 0.4 ? ' · Tilted ' + Math.abs(A.tilt.deg).toFixed(1) + '° — try Auto-level in Adjust.' : ''}</p>`;
+    const { shots, big, advice, moves, tilt } = E.rec;
+    const note = [moves[0]?.text, advice.slice(-1)[0]?.text, tilt && Math.abs(tilt.deg) > 0.7 && tilt.conf > 0.4 ? `Tilted ${Math.abs(tilt.deg).toFixed(1)}° — try Auto-level in Adjust.` : ''].filter(Boolean).join(' ');
+    P.innerHTML = `<div class="looks" id="recList"></div><p class="rec" style="margin-top:8px">${esc(note)}</p>`;
     const box = $('#recList');
     const add = (name, crop, i) => {
-      const b = document.createElement('button'); if ((E.crop === null && crop === null) || (E.crop && crop && E.crop.i === i)) b.className = 'on';
+      const b = document.createElement('button'); if ((!E.crop && !crop) || (E.crop && crop && E.crop.i === i)) b.className = 'on';
       const c = document.createElement('canvas'); const r = crop || { x: 0, y: 0, w: 1, h: 1 }; const k = 132 / Math.max(r.w * big.width, r.h * big.height);
-      c.width = Math.round(r.w * big.width * k); c.height = Math.round(r.h * big.height * k);
+      c.width = Math.max(1, Math.round(r.w * big.width * k)); c.height = Math.max(1, Math.round(r.h * big.height * k));
       c.getContext('2d').drawImage(big, r.x * big.width, r.y * big.height, r.w * big.width, r.h * big.height, 0, 0, c.width, c.height);
       b.innerHTML = `<img src="${c.toDataURL('image/jpeg', 0.75)}" alt="" style="height:86px;width:auto;max-width:120px"><span>${esc(name)}</span>`;
-      b.onclick = () => { E.crop = crop ? { ...crop, i } : null; applyCrop(); for (const x of box.children) x.classList.toggle('on', x === b); };
+      b.onclick = () => { pushHist(); E.crop = crop ? { ...crop, i } : null; applyCrop(true); for (const x of box.children) x.classList.toggle('on', x === b); };
       box.appendChild(b);
     };
     add('Original', null, -1);
     shots.forEach((s, i) => add(`${s.title} · ${arName(s.ar)}`, s.crop, i));
   } catch (e) { console.error(e); P.innerHTML = '<p class="rec">Could not analyze this photo.</p>'; $('#edBusy').hidden = true; }
 }
-const arName = (a) => ({ 0.75: '3:4', 1.3333: '4:3', 0.8: '4:5', 1: '1:1', 0.5625: '9:16', 1.7778: '16:9' })[Math.round(a * 10000) / 10000] || '';
+const arName = (a) => ({ 0.75: '3:4', 1.3333: '4:3', 0.8: '4:5', 1: '1:1', 0.5625: '9:16', 1.7778: '16:9', 1.5: '3:2', 0.6667: '2:3' })[Math.round(a * 10000) / 10000] || '';
 function applyCrop() {
   const o = E.orig, r = E.crop;
-  if (!r) { ed.setImage(o); }
+  if (!r) ed.setImage(o);
   else {
-    const c = document.createElement('canvas'); c.width = Math.round(r.w * o.width); c.height = Math.round(r.h * o.height);
+    const c = document.createElement('canvas'); c.width = Math.max(1, Math.round(r.w * o.width)); c.height = Math.max(1, Math.round(r.h * o.height));
     c.getContext('2d').drawImage(o, r.x * o.width, r.y * o.height, c.width, c.height, 0, 0, c.width, c.height);
     ed.setImage(c);
   }
@@ -729,31 +819,34 @@ function applyCrop() {
 async function autoLevel() {
   $('#edBusy').hidden = false;
   try {
-    if (!E.rec) { const { A, big } = await analyzePhoto(ed.src); E.rec = E.rec || null; E.tilt = A.tilt; } else E.tilt = E.rec.A.tilt;
-    const t = E.tilt;
+    const r = E.rec || await analyzePhoto(ed.src, [ed.w / ed.h]);
+    const t = r.tilt;
     if (t && t.conf > 0.3 && Math.abs(t.deg) > 0.3 && Math.abs(t.deg) < 15) { pushHist(); E.params.rot = (-t.deg * Math.PI) / 180; renderPreview(); renderTab('adjust'); toast(`Straightened ${Math.abs(t.deg).toFixed(1)}°`); }
     else toast('Already level — no strong horizon or verticals found.');
   } catch (e) { toast('Could not level'); }
   $('#edBusy').hidden = true;
 }
-$('#edClose').onclick = () => { if (E.hist.length && !confirmDiscard()) return; backToCam(); };
-function confirmDiscard() { return true; }
+$('#edClose').onclick = async () => {
+  const msg = E.saved ? 'Delete this photo from Your shots?' : 'Delete this capture? It will be removed from Your shots.';
+  if (!(await ask(msg))) return;
+  if (E.recId != null) { try { await store.del(E.recId); } catch (e) {} refreshThumb(); }
+  backToCam();
+};
 function backToCam() { if (stream) { show('cam'); layout(); } else show('start'); }
 
-// save
-let pendingShare = null;
+// save (replaces the auto-saved original with the edited photo)
+async function toJpeg(canvas, q = 0.93) { return new Promise((r) => canvas.toBlob(r, 'image/jpeg', q)); }
+function thumbOf(c) { return scaled(c, 300).toDataURL('image/jpeg', 0.8); }
 $('#edSave').onclick = async () => {
   $('#edBusy').hidden = false;
   await sleep(30);
   try {
-    const out = ed.export(E.params, E.frame, E.caption, 4096);
-    const blob = await new Promise((r) => out.toBlob(r, 'image/jpeg', 0.93));
-    const tc = document.createElement('canvas'), k = 300 / Math.max(out.width, out.height); tc.width = Math.round(out.width * k); tc.height = Math.round(out.height * k);
-    tc.getContext('2d').drawImage(out, 0, 0, tc.width, tc.height);
-    const thumb = tc.toDataURL('image/jpeg', 0.8);
-    await store.add({ blob, thumb, t: Date.now(), w: out.width, h: out.height });
-    pendingShare = blob;
-    $('#lastThumb').src = thumb;
+    const out = ed.export(P_(), E.frame, E.caption, 4096);
+    const blob = await toJpeg(out);
+    const rec = { blob, thumb: thumbOf(out), t: Date.now(), w: out.width, h: out.height, edited: true };
+    if (E.recId != null) rec.id = E.recId;
+    E.recId = await store.put(rec); E.saved = true;
+    $('#lastThumb').src = rec.thumb;
     renderPreview();
     $('#edBusy').hidden = true;
     savedSheet(blob);
@@ -770,13 +863,16 @@ async function shareBlob(blob) {
   try {
     if (navigator.canShare && navigator.canShare({ files: [file] })) { await navigator.share({ files: [file] }); return; }
   } catch (e) { if (e.name === 'AbortError') return; }
-  const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = file.name; document.body.appendChild(a); a.click(); a.remove();
-  setTimeout(() => URL.revokeObjectURL(a.href), 4000);
+  // fallback: show the image full screen so it can be long-pressed → "Save to Photos"
+  const url = URL.createObjectURL(blob);
+  const v = $('#galView'); $('#galImg').src = url; v.hidden = false; show('gallery'); v.dataset.url = url;
+  toast('Long-press the photo and choose “Save to Photos”', 4000);
 }
 
 // ---------------- gallery ----------------
-async function refreshThumb() { try { const a = await store.all(); if (a[0]) $('#lastThumb').src = a[0].thumb; } catch (e) {} }
+async function refreshThumb() { try { const a = await store.all(); $('#lastThumb').src = a[0] ? a[0].thumb : ''; } catch (e) {} }
 let galCur = null;
+function setGalImg(blob) { const v = $('#galView'); if (v.dataset.url) URL.revokeObjectURL(v.dataset.url); const u = blob ? URL.createObjectURL(blob) : ''; v.dataset.url = u; $('#galImg').src = u; }
 async function openGallery() {
   show('gallery');
   const g = $('#galGrid'); g.innerHTML = '';
@@ -785,36 +881,34 @@ async function openGallery() {
   if (!items.length) { g.innerHTML = '<p>No shots yet. Take one!</p>'; return; }
   for (const it of items) {
     const b = document.createElement('button'); b.innerHTML = `<img src="${it.thumb}" alt="">`;
-    b.onclick = () => { galCur = it; $('#galImg').src = URL.createObjectURL(it.blob); $('#galView').hidden = false; };
+    b.onclick = () => { galCur = it; setGalImg(it.blob); $('#galView').hidden = false; };
     g.appendChild(b);
   }
 }
 $('#btnGallery').onclick = openGallery;
 $('#btnGalleryStart').onclick = openGallery;
 $('#galBack').onclick = () => backToCam();
-$('#galClose').onclick = () => ($('#galView').hidden = true);
+$('#galClose').onclick = () => { setGalImg(null); $('#galView').hidden = true; };
 $('#galShare').onclick = () => galCur && shareBlob(galCur.blob);
-$('#galDel').onclick = async () => { if (!galCur) return; await store.del(galCur.id); $('#galView').hidden = true; openGallery(); refreshThumb(); };
-$('#galEdit').onclick = async () => {
-  if (!galCur) return;
-  const img = new Image(); img.src = URL.createObjectURL(galCur.blob); await img.decode();
-  const c = document.createElement('canvas'); c.width = img.naturalWidth; c.height = img.naturalHeight; c.getContext('2d').drawImage(img, 0, 0);
-  $('#galView').hidden = true; openEditor(c);
-};
+$('#galDel').onclick = async () => { if (!galCur || !(await ask('Delete this photo?'))) return; await store.del(galCur.id); setGalImg(null); $('#galView').hidden = true; openGallery(); refreshThumb(); };
+async function blobToCanvas(blob) {
+  const url = URL.createObjectURL(blob);
+  try {
+    const img = new Image(); img.src = url; await img.decode();
+    const k = Math.min(1, 4096 / Math.max(img.naturalWidth, img.naturalHeight));
+    const c = document.createElement('canvas'); c.width = Math.round(img.naturalWidth * k); c.height = Math.round(img.naturalHeight * k);
+    c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
+    return c;
+  } finally { URL.revokeObjectURL(url); }
+}
+$('#galEdit').onclick = async () => { if (!galCur) return; const c = await blobToCanvas(galCur.blob); setGalImg(null); $('#galView').hidden = true; openEditor(c, { recId: galCur.id, saved: true }); };
 
 // ---------------- import a photo ----------------
 $('#fileIn').onchange = async (e) => {
   const f = e.target.files[0]; if (!f) return;
   loader('Opening photo…');
-  try {
-    const img = new Image(); img.src = URL.createObjectURL(f); await img.decode();
-    const k = Math.min(1, 4096 / Math.max(img.naturalWidth, img.naturalHeight));
-    const c = document.createElement('canvas'); c.width = Math.round(img.naturalWidth * k); c.height = Math.round(img.naturalHeight * k);
-    c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
-    loader(''); openEditor(c);
-    for (const x of $('#edTabs').children) x.classList.toggle('on', x.dataset.tab === 'recompose');
-    renderTab('recompose');
-  } catch (err) { loader(''); toast('Could not open that photo'); }
+  try { const c = await blobToCanvas(f); loader(''); openEditor(c, { tab: 'recompose' }); }
+  catch (err) { loader(''); toast('Could not open that photo'); }
   e.target.value = '';
 };
 
@@ -822,4 +916,4 @@ $('#fileIn').onchange = async (e) => {
 requestAnimationFrame(loop);
 if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js').catch(() => {});
 if (!window.isSecureContext) $('#startNote').textContent = 'Open this app over https:// for camera access.';
-window.__vantage = { st, set, scan, startGuide, capture, openEditor };
+window.__vantage = { st, set, scan, startGuide, capture, openEditor, ai };

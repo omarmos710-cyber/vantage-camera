@@ -85,7 +85,7 @@ svg{fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-l
 .side{position:absolute;right:12px;top:calc(var(--sat) + 64px);display:flex;flex-direction:column;gap:10px;z-index:4}
 
 /* sheets */
-.sheet{position:absolute;left:0;right:0;bottom:0;background:rgba(23,21,19,.97);border-radius:20px 20px 0 0;padding:12px 0 calc(var(--sab) + 14px);z-index:20;box-shadow:0 -10px 40px rgba(0,0,0,.5);max-height:62%;display:flex;flex-direction:column}
+.sheet{position:absolute;left:0;right:0;bottom:0;background:rgba(23,21,19,.97);border-radius:20px 20px 0 0;padding:12px 0 calc(var(--sab) + 14px);z-index:20;box-shadow:0 -10px 40px rgba(0,0,0,.5);max-height:48%;display:flex;flex-direction:column}
 .sheet.tall{max-height:78%}
 .sheet-head{display:flex;align-items:center;gap:10px;padding:2px 18px 10px}
 .sheet-head b{font-size:17px}
@@ -156,3 +156,14 @@ svg{fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-l
 #loader i{width:34px;height:34px;border-radius:50%;border:3px solid #444;border-top-color:var(--brass);animation:spin .8s linear infinite;margin:auto}
 @keyframes spin{to{transform:rotate(360deg)}}
 @media (prefers-reduced-motion:reduce){#scanFx i,#loader i,.scan.busy{animation:none}}
+
+.shot.move{background:#2a2418;border-color:#5a4a26;display:flex;flex-direction:column}
+.shot.move i{display:grid;place-items:center;height:88px;color:var(--brass)}
+.shot.move i svg{width:46px;height:46px;stroke-width:2.2}
+.shot.move b{color:var(--brass)}
+#shotSheet .shot canvas{max-height:150px;object-fit:cover}
+#modal{position:fixed;inset:0;background:rgba(0,0,0,.6);display:grid;place-items:center;z-index:120;padding:24px}
+.mbox{background:var(--panel2);border:1px solid var(--line);border-radius:18px;padding:20px;max-width:320px;width:100%;text-align:center}
+.mbox p{margin:0 0 16px;font-size:16px}
+.mrow{display:flex;gap:10px;justify-content:center}
+.primary.danger{background:var(--bad);color:#fff}

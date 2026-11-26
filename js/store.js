@@ -14,3 +14,4 @@ export const add = (rec) => tx('readwrite', (s) => s.add(rec));
 export const del = (id) => tx('readwrite', (s) => s.delete(id));
 export const get = (id) => tx('readonly', (s) => s.get(id));
 export async function all() { const d = await open(); return new Promise((res, rej) => { const out = []; const t = d.transaction(ST, 'readonly'); const c = t.objectStore(ST).openCursor(null, 'prev'); c.onsuccess = () => { const cur = c.result; if (cur) { out.push(cur.value); cur.continue(); } else res(out); }; c.onerror = () => rej(c.error); }); }
+export const put = (rec) => tx('readwrite', (s) => s.put(rec));

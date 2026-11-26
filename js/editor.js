@@ -22,8 +22,12 @@ void main(){
  if(blur>0.&&hasMask>.5){
   float m=texture2D(msk,u).r;
   vec3 acc=vec3(0);float n=0.;
-  for(int i=0;i<24;i++){float a=float(i)*2.39996;float r=sqrt(float(i)/24.)*blur*.035;vec2 o=vec2(cos(a),sin(a)*asp)*r;acc+=S(u+o);n+=1.;}
-  c=mix(acc/n,c,smoothstep(.25,.75,m));
+  float mf=(texture2D(msk,u+vec2(.004,0)).r+texture2D(msk,u-vec2(.004,0)).r+texture2D(msk,u+vec2(0,.004)).r+texture2D(msk,u-vec2(0,.004)).r+m*4.)/8.;
+  for(int i=0;i<48;i++){float a=float(i)*2.39996;float r=sqrt((float(i)+.5)/48.)*blur*.06;vec2 o=vec2(cos(a),sin(a)*asp)*r;
+   vec3 sm=S(u+o);float l=lum(sm);float wgt=1.+smoothstep(.75,1.,l)*3.;  // bright spots bloom like real bokeh
+   float ms=texture2D(msk,u+o).r; wgt*=1.-ms*.9;                       // don't smear the person into the background
+   acc+=sm*wgt;n+=wgt;}
+  c=mix(acc/max(n,.001),c,smoothstep(.3,.7,mf));
  }
  vec3 l=toLin(clamp(c,0.,1.));
  l*=exp2(exposure);

@@ -4,7 +4,7 @@ self.onmessage = async (e) => {
   const { id, op, a } = e.data;
   try {
     let r;
-    if (op === 'init') r = await P.initAI();
+    if (op === 'init') { if (typeof OffscreenCanvas === 'undefined') throw new Error('no OffscreenCanvas in worker'); r = await P.initAI(); }
     else if (op === 'scan') r = await P.scanFrame(a);
     else if (op === 'pose') r = await P.poseOf(a.img);
     else if (op === 'mask') r = await P.personMask(a.img);

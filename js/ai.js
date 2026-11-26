@@ -25,7 +25,7 @@ export async function initAI() {
   return true;
 }
 export async function ensurePose() {
-  if (!M.pose) { await initAI(); M.pose = await make(V.PoseLandmarker, 'pose_landmarker_lite.task', { numPoses: 3, minPoseDetectionConfidence: 0.5, minPosePresenceConfidence: 0.5 }); }
+  if (!M.pose) { await initAI(); M.pose = await make(V.PoseLandmarker, 'pose_landmarker_lite.task', { numPoses: 6, minPoseDetectionConfidence: 0.4, minPosePresenceConfidence: 0.4 }); }
   return M.pose;
 }
 export async function ensureSeg() {

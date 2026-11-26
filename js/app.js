@@ -3,6 +3,7 @@ import { AI, Track } from './bridge.js';
 import { POSES, POSE_CATS, fitPose, poseThumb, matchPose } from './poses.js';
 import { Editor, LOOKS, SLIDERS, FRAMES, composeFrame } from './editor.js';
 import * as store from './store.js';
+import { addExif, dataURLBytes } from './exif.js';
 
 const $ = (s) => document.querySelector(s);
 const clamp = (v, a, b) => (v < a ? a : v > b ? b : v);
@@ -13,7 +14,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const ASPECTS = [['3:4', 3 / 4], ['4:5', 4 / 5], ['1:1', 1], ['2:3', 2 / 3], ['9:16', 9 / 16], ['4:3', 4 / 3], ['3:2', 3 / 2], ['16:9', 16 / 9]];
 const GRIDS = ['Off', 'Rule of thirds', 'Golden ratio', 'Diagonals', 'Golden spiral', 'Center square'];
 const SET_KEY = 'vantage.settings.v1';
-const set = Object.assign({ level: true, hist: false, zebra: false, peak: false, coach: true, autoshoot: false, fullres: false, sound: true, grid: 1, aspect: 0, timer: 0 }, (() => { try { return JSON.parse(localStorage.getItem(SET_KEY)) || {}; } catch (e) { return {}; } })());
+const set = Object.assign({ shareOnSave: true, level: true, hist: false, zebra: false, peak: false, coach: true, autoshoot: false, fullres: false, sound: true, grid: 1, aspect: 0, timer: 0 }, (() => { try { return JSON.parse(localStorage.getItem(SET_KEY)) || {}; } catch (e) { return {}; } })());
 const saveSet = () => { try { localStorage.setItem(SET_KEY, JSON.stringify(set)); } catch (e) {} };
 const st = {
   screen: 'start', cam: 'photo', mode: 'live', // live | scanning | pick | guide
@@ -38,7 +39,17 @@ function ask(text, yes = 'Delete') {
     m.onclick = (e) => { const b = e.target.closest('button'); if (!b) return; m.hidden = true; res(b.dataset.v === '1'); };
   });
 }
-function haptic() { if (set.sound) try { navigator.vibrate?.(12); } catch (e) {} }
+let actx = null;
+function haptic() {
+  if (!set.sound) return;
+  try { navigator.vibrate?.(12); } catch (e) {}
+  try { // iPhone has no web vibration — give a soft shutter click instead
+    actx = actx || new (window.AudioContext || window.webkitAudioContext)();
+    const n = actx.sampleRate * 0.05, buf = actx.createBuffer(1, n, actx.sampleRate), d = buf.getChannelData(0);
+    for (let i = 0; i < n; i++) d[i] = (Math.random() * 2 - 1) * Math.exp(-i / (n / 6)) * 0.35;
+    const src = actx.createBufferSource(); src.buffer = buf; src.connect(actx.destination); src.start();
+  } catch (e) {}
+}
 
 // ---------------- camera ----------------
 const video = $('#video'), vf = $('#vf'), ov = $('#ov'), octx = ov.getContext('2d');
@@ -66,7 +77,7 @@ async function openCamera(deviceId) {
   $('#btnTorch').hidden = !caps.torch;
   layout();
 }
-const LENS_KEY = 'vantage.lenses.v2';
+const LENS_KEY = 'vantage.lenses.v3';
 async function discoverLenses() {
   try {
     const devs = (await navigator.mediaDevices.enumerateDevices()).filter((d) => d.kind === 'videoinput');
@@ -87,39 +98,45 @@ async function discoverLenses() {
       if (wasOpen) await openCamera();
     }
     const isBack = (l) => (l.facing ? l.facing === 'environment' : !/front|user|facetime|avant|vorder|أمام/i.test(l.label));
-    lenses.list = devs.map((d) => ({ id: d.deviceId, label: d.label, ...(cache[d.deviceId] || {}) })).filter(isBack)
-      .map((l) => ({ ...l, kind: l.zoom && l.zoom.min <= 1.01 && l.zoom.max >= 2 ? 'virtual' : /ultra/i.test(l.label) ? 'ultra' : /tele/i.test(l.label) ? 'tele' : 'wide' }));
-    // the multi-lens "virtual" camera is the one with the widest zoom range — no label needed
-    lenses.virtual = lenses.list.filter((l) => l.kind === 'virtual').sort((a, b) => b.zoom.max - a.zoom.max)[0] || null;
+    lenses.list = devs.map((d) => ({ id: d.deviceId, label: d.label, ...(cache[d.deviceId] || {}) })).filter(isBack).map((l) => {
+      // Two conventions exist. Current WebKit: zoom value = displayed factor, multi-lens cameras report min 0.5.
+      // Older WebKit: multi-lens cameras report min 1 where 1 = ultra-wide (factor = zoom / 2).
+      const z = l.zoom, multi = /triple|dual/i.test(l.label);
+      let kind = /ultra/i.test(l.label) ? 'ultra' : /tele/i.test(l.label) ? 'tele' : 'wide', k = 1;
+      if (z && z.min < 0.9) { kind = 'virtual'; k = 1; }
+      else if (z && multi && z.min <= 1.01 && z.max >= 2) { kind = 'virtual'; k = 0.5; }
+      return { ...l, kind, k };
+    });
+    const v = lenses.list.filter((l) => l.kind === 'virtual').sort((a, b) => (a.zoom.min * a.k) - (b.zoom.min * b.k) || b.zoom.max - a.zoom.max);
+    lenses.virtual = v[0] || null;
   } catch (e) { console.warn(e); }
   loader('');
 }
 async function setupLenses() {
-  hw = { mode: 'digital', zoom: 1, disp: 1 };
+  hw = { mode: 'digital', zoom: 1, disp: 1, k: 1 };
   if (facing === 'environment' && lenses.virtual) {
     try {
       await openCamera(lenses.virtual.id);
-      if (caps.zoom && caps.zoom.min <= 1.01 && caps.zoom.max >= 2) {
-        // Multi-lens camera: zoom 1 = ultra-wide (0.5×), 2 = main (1×), higher = telephoto
-        hw = { mode: 'virtual', zoom: 2, disp: 1, max: caps.zoom.max };
-        await applyHw(2);
+      const k = lenses.virtual.k;
+      if (caps.zoom && caps.zoom.min * k < 0.9) {
+        hw = { mode: 'virtual', k, zoom: 1 / k, disp: 1, min: caps.zoom.min * k, max: caps.zoom.max * k };
+        await applyHw(1);
       }
     } catch (e) { console.warn('virtual lens failed', e); await openCamera(); }
   }
+  curLens = 'wide';
   buildZoomBar();
 }
-async function applyHw(z) {
-  hw.zoom = z; hw.disp = z / 2;
-  try { await streamTrack().applyConstraints({ advanced: [{ zoom: z }] }); } catch (e) { console.warn('zoom', e); }
+// d = displayed zoom factor (0.5 = ultra-wide, 1 = main, 2/3/5 = tele or sensor crop)
+async function applyHw(d) {
+  hw.disp = d; hw.zoom = d / (hw.k || 1);
+  try { await streamTrack().applyConstraints({ advanced: [{ zoom: hw.zoom }] }); } catch (e) { console.warn('zoom', e); }
 }
+function opticalStops() { return [0.5, 1, 2, 3, 5].filter((d) => d >= (hw.min ?? 1) - 0.01 && d <= (hw.max ?? 1) + 0.01); }
 function streamTrack() { return stream && stream.getVideoTracks()[0]; }
 function zoomOptions() {
   if (facing === 'user') return [{ d: 1 }, { d: 2, dig: true }];
-  if (hw.mode === 'virtual') {
-    const o = [{ d: 0.5 }, { d: 1 }, { d: 2 }];
-    if (hw.max >= 6) o.push({ d: 3 }); if (hw.max >= 10) o.push({ d: 5 });
-    return o;
-  }
+  if (hw.mode === 'virtual') return opticalStops().map((d) => ({ d }));
   const o = [];
   if (lenses.list.some((l) => l.kind === 'ultra')) o.push({ d: 0.5, lens: 'ultra' });
   o.push({ d: 1, lens: 'wide' });
@@ -146,12 +163,11 @@ function markZoom() {
 }
 let curLens = 'wide';
 async function setZoom(o) {
-  if (st.mode !== 'live') { toast('Finish or cancel the current shot first', 1500); return; }
-  if (hw.mode === 'virtual' && !o.dig) {
-    st.dz = 1; await applyHw(o.d * 2);
-  } else if (o.lens && o.lens !== curLens) {
+  if (st.mode !== 'live' && st.mode !== 'move') { toast('Finish or cancel the current shot first', 1500); return; }
+  if (hw.mode === 'virtual' && !o.dig) { st.dz = 1; await applyHw(o.d); }
+  else if (o.lens && o.lens !== curLens) {
     const l = lenses.list.find((x) => x.kind === o.lens);
-    if (l) { await openCamera(l.id).catch(() => toast('Could not switch lens')); curLens = o.lens; hw.disp = o.d; st.dz = 1; }
+    if (l) { try { await openCamera(l.id); curLens = o.lens; hw.disp = o.d; hw.lensId = l.id; st.dz = 1; } catch (e) { toast('Could not switch lens'); } }
   } else if (o.lens) { st.dz = 1; }
   else { st.dz = o.d / hw.disp; }
   positionVideo(); markZoom();
@@ -215,7 +231,7 @@ function onMotion(e) {
   let { x, y, z } = a;
   if (st.gsign == null) { if (Math.abs(y) > 6) st.gsign = y > 0 ? 1 : -1; else return; }
   x *= st.gsign; y *= st.gsign; z *= st.gsign;
-  const roll = (Math.atan2(x, y) * 180) / Math.PI, pitch = (Math.asin(clamp(z / 9.81, -1, 1)) * 180) / Math.PI;
+  const roll = (Math.atan2(x, y) * 180) / Math.PI, pitch = -(Math.asin(clamp(z / 9.81, -1, 1)) * 180) / Math.PI; // pitch > 0: camera aimed up
   st.roll = st.roll == null ? roll : st.roll * 0.8 + roll * 0.2;
   st.pitch = st.pitch == null ? pitch : st.pitch * 0.8 + pitch * 0.2;
   const r = e.rotationRate; if (r && r.alpha != null) st.steady = st.steady * 0.85 + 0.15 * Math.hypot(r.alpha, r.beta, r.gamma);
@@ -254,21 +270,22 @@ function warmAI(visible) {
 function minCropW() {
   // keep every suggested shot sharp: at least ~760 px wide after using the best optical lens available
   const sw = Math.min(video.videoWidth, video.videoHeight) || 1080;
-  const boost = hw.mode === 'virtual' ? Math.min(hw.max / 2, 3) / hw.disp : 1;
+  const boost = hw.mode === 'virtual' ? Math.min(hw.max, 3) / hw.disp : 1;
   return clamp(760 / (sw * boost) * (st.ar >= 1 ? fa() : 1), 0.12, 0.6);
 }
 async function scan({ silent = false } = {}) {
-  if (st.busy) return; st.busy = true;
+  if (st.busy) { if (!silent) { st.pendingScan = true; pill('Finding your shot…'); } return; }
+  st.busy = true;
   try {
     if (!silent) {
       exitGuide(true); st.mode = 'scanning'; st.dz = 1; positionVideo();
       $('#scanFx').hidden = false; $('#btnScan').classList.add('busy'); pill('Finding your shot…'); $('#shotSheet').hidden = true;
       // look through the widest lens so shots can go beyond your current view
-      if (hw.mode === 'virtual' && hw.zoom > 1) { st.restoreZoom = hw.zoom; await applyHw(1); await sleep(450); }
+      if (hw.mode === 'virtual' && hw.disp > hw.min + 0.01) { st.restoreZoom = hw.disp; await applyHw(hw.min); await sleep(450); }
       markZoom();
     }
     await warmAI(!silent);
-    const big = imgData(grab(640)), small = imgData(grab(320)), trackImg = imgData(grab(200, undefined, gc3));
+    const big = imgData(grab(640)), small = imgData(grab(320)), trackImg = imgData(grab(360, undefined, gc3));
     const view = viewRect();
     const r = await ai.scan({ big, small, ar: st.ar, minCropW: minCropW(), sensors: { pitch: st.pitch, roll: rollRel() }, max: 6 });
     st.scan = { ...r, trackImg, t: performance.now(), hwZoom: hw.zoom, view, thumb: silent ? null : grab(480) };
@@ -280,7 +297,7 @@ async function scan({ silent = false } = {}) {
     $('#btnScan').hidden = true; $('#btnCancel').hidden = false;
   } catch (e) {
     console.error(e); toast('Scan failed: ' + (e.message || e)); exitGuide(); $('#scanFx').hidden = true; loader('');
-  } finally { st.busy = false; $('#btnScan').classList.remove('busy'); }
+  } finally { st.busy = false; $('#btnScan').classList.remove('busy'); if (st.pendingScan) { st.pendingScan = false; setTimeout(() => scan(), 0); } }
 }
 const cap = (s) => s.charAt(0).toUpperCase() + s.slice(1);
 const SCENE_NAMES = { interior: 'Interior', architecture: 'Architecture', food: 'Food', portrait: 'People', landscape: 'Landscape', street: 'Street', animal: 'Animal', night: 'Night', still: 'Still life' };
@@ -302,7 +319,7 @@ function renderShotSheet() {
     const cx = c.getContext('2d'); if (st.mirror) { cx.translate(cw, 0); cx.scale(-1, 1); }
     cx.drawImage(thumb, s.crop.x * thumb.width, s.crop.y * thumb.height, s.crop.w * thumb.width, s.crop.h * thumb.height, 0, 0, cw, ch);
     const pct = Math.round(clamp(s.final, 0, 1) * 100);
-    const outside = s.crop.x < st.scan.view.x - 0.01 || s.crop.y < st.scan.view.y - 0.01 || s.crop.x + s.crop.w > st.scan.view.x + st.scan.view.w + 0.01;
+    const V = st.scan.view, outside = s.crop.x < V.x - 0.01 || s.crop.y < V.y - 0.01 || s.crop.x + s.crop.w > V.x + V.w + 0.01 || s.crop.y + s.crop.h > V.y + V.h + 0.01;
     b.appendChild(c);
     const d = document.createElement('div');
     d.innerHTML = `<b>${i + 1}. ${esc(s.title)}</b><small>${esc(s.tip)}${outside ? ' (wider than your view — uses 0.5×)' : ''}</small><div class="meter"><i style="width:${pct}%"></i></div>`;
@@ -328,22 +345,19 @@ async function startGuide(i) {
   if (hw.mode === 'virtual') {
     // switch to the longest optical lens that still contains the whole shot → sharper capture
     const b = baseView(), need = hw.disp * (b.w / s.crop.w);
-    const stops = [0.5, 1, 2, 3, 5].filter((d) => d * 2 <= hw.max + 0.01);
-    let pick = hw.disp; for (const d of stops) if (d <= need * 0.95 && d > pick) pick = d;
+    let pick = hw.disp; for (const d of opticalStops()) if (d <= need * 0.95 && d > pick) pick = d;
     if (pick !== hw.disp) {
       const zr = pick / hw.disp;
       start = { x: (s.crop.x - 0.5) * zr + 0.5, y: (s.crop.y - 0.5) * zr + 0.5, w: s.crop.w * zr, h: s.crop.h * zr };
-      pill('Switching lens…'); await applyHw(pick * 2); await sleep(450); markZoom();
+      pill('Switching lens…'); await applyHw(pick); await sleep(450); markZoom();
     }
   }
   st.restoreZoom = null;
   st.target = s; st.mode = 'guide';
   // small shots get a sharper tracking image (≈40 px across the shot)
-  st.trackRes = 200;
-  let initImg = cloneImg(st.scan.trackImg);
-  const want = Math.round(clamp(40 / start.w, 200, 400));
-  if (want > 220) { st.trackRes = want; if (hw.zoom === st.scan.hwZoom) initImg = imgData(grab(want, undefined, gc3)); }
-  await track.init(initImg, s.crop, start);
+  st.trackRes = Math.round(clamp(40 / start.w, 200, 360));
+  await track.init(cloneImg(st.scan.trackImg), s.crop, start); // reference = the exact frame the shot was chosen from
+  st.zf = 1;
   st.tr = { region: { ...start }, conf: 1, trusted: true, lost: false };
   $('#btnScan').hidden = true; $('#btnCancel').hidden = false;
   tip(s.tip);
@@ -359,7 +373,9 @@ let trackBusy = false;
 async function trackStep() {
   if (trackBusy) return; trackBusy = true;
   try {
-    const res = await track.update(imgData(grab(st.trackRes || 200, undefined, gc3)), 1);
+    const zf = st.zf || 1; st.zf = 1;
+    const res = await track.update(imgData(grab(st.trackRes || 200, undefined, gc3)), 1, zf);
+    if (!res.region) return;
     if (st.mode !== 'guide') return;
     st.tr = res;
     guideStatus(res);
@@ -377,13 +393,17 @@ function guideStatus(res) {
   const rr = rollRel();
   let status, ready = false;
   if (res.lost) status = 'Lost it — point back at the scene';
-  else if (!res.trusted) status = 'Finding the shot…';
-  else if (r.w > b.w * 1.03) status = hw.mode === 'virtual' && hw.zoom > 1 ? 'Too tight — tap .5×' : 'Step back a little';
+  else if (!res.trusted || !res.steady) status = 'Finding the shot…';
+  else if (r.w > b.w * 1.03) {
+    const wider = hw.mode === 'virtual' ? opticalStops().filter((d) => d < hw.disp - 0.01).pop() : null;
+    if (wider && !st.widening) { st.widening = true; const zr = wider / hw.disp; status = 'Widening lens…'; applyHw(wider).then(() => { st.zf = zr; st.widening = false; markZoom(); }); }
+    else status = wider ? 'Widening lens…' : 'Step back a little';
+  }
   else if (Math.abs(ndx) > 0.05 || Math.abs(ndy) > 0.05) {
     const h = Math.abs(ndx) > 0.05 ? (ndx > 0 ? 'right' : 'left') : '', v = Math.abs(ndy) > 0.05 ? (ndy > 0 ? 'down' : 'up') : '';
     status = 'Aim ' + [v, h].filter(Boolean).join(' & ');
   } else if (Math.abs(st.dz - desired) / desired > 0.07 && desired <= 10) status = 'Hold — framing…';
-  else if (rr != null && Math.abs(rr) > 2 && set.level) status = `Level it (${rr > 0 ? '↺' : '↻'} ${Math.abs(rr).toFixed(0)}°)`;
+  else if (rr != null && Math.abs(rr) > 2 && set.level) status = `Level it (${rr < 0 ? '↺' : '↻'} ${Math.abs(rr).toFixed(0)}°)`;
   else if (st.steady > 25) status = 'Hold steady';
   else if (res.weak) { status = 'Ready (low-detail area)'; ready = true; }
   else { status = 'Ready'; ready = true; }
@@ -582,13 +602,21 @@ async function capture() {
       cd.hidden = true;
     }
     const f = $('#flash'); f.classList.remove('go'); void f.offsetWidth; f.classList.add('go'); haptic();
-    const region = st.mode === 'guide' && st.tr && !set.fullres && !st.tr.lost ? st.tr.region : viewRect();
-    const c = captureRegion(region);
+    // keep the whole visible frame; the guided composition becomes a reversible crop
+    const vr = viewRect(), guided = st.mode === 'guide' && st.tr && st.tr.trusted && !st.tr.lost && !set.fullres;
+    const c = captureRegion(vr);
+    let crop = null;
+    if (guided) {
+      const r = st.tr.region; let x = (r.x - vr.x) / vr.w; const w = r.w / vr.w;
+      if (st.mirror) x = 1 - x - w;
+      crop = { x: clamp(x, 0, 1 - Math.min(1, w)), y: clamp((r.y - vr.y) / vr.h, 0, 1 - Math.min(1, r.h / vr.h)), w: Math.min(1, w), h: Math.min(1, r.h / vr.h), i: 'guided' };
+      if (crop.w > 0.97 && crop.h > 0.97) crop = null;
+    }
     const ev = caps.exposureCompensation ? 0 : st.ev;
     exitGuide();
     let recId = null;
-    try { const blob = await new Promise((r) => c.toBlob(r, 'image/jpeg', 0.94)); recId = await store.add({ blob, thumb: scaledThumb(c), t: Date.now(), w: c.width, h: c.height }); $('#lastThumb').src = scaledThumb(c); } catch (e) { console.warn('autosave failed', e); }
-    openEditor(c, { exposure: ev, recId, saved: false });
+    try { const blob = await new Promise((r) => c.toBlob(r, 'image/jpeg', 0.94)); recId = await store.add({ blob, thumb: scaledThumb(c), t: Date.now(), w: c.width, h: c.height, original: true }); $('#lastThumb').src = scaledThumb(c); $('#lastThumb').hidden = false; } catch (e) { console.warn('autosave failed', e); }
+    openEditor(c, { exposure: ev, recId, saved: false, crop });
   } finally { st.capturing = false; }
 }
 
@@ -657,6 +685,7 @@ document.querySelector('.modes').onclick = (e) => {
   else tip('');
 };
 $('#poseClose').onclick = () => ($('#poseSheet').hidden = true);
+$('#shotClose').onclick = () => exitGuide();
 $('#pill').onclick = () => { if (st.cam === 'pose') openPoseSheet(); };
 $('#pill').style.pointerEvents = 'auto';
 document.addEventListener('click', (e) => { // close sheets when tapping outside
@@ -666,8 +695,14 @@ $('#btnTimer em').textContent = set.timer ? set.timer + 's' : ''; $('#btnTimer')
 window.addEventListener('resize', () => { if (st.screen === 'cam') layout(); });
 document.addEventListener('visibilitychange', async () => {
   if (document.hidden || st.screen !== 'cam') return;
-  if (!stream || stream.getVideoTracks()[0]?.readyState === 'ended') {
-    try { await openCamera(hw.mode === 'virtual' ? lenses.virtual?.id : undefined); if (hw.mode === 'virtual') await applyHw(hw.zoom); markZoom(); } catch (e) {}
+  await sleep(600);
+  const t = stream && stream.getVideoTracks()[0];
+  if (!t || t.readyState === 'ended' || t.muted) {
+    try {
+      await openCamera(hw.mode === 'virtual' ? lenses.virtual?.id : hw.lensId);
+      if (hw.mode === 'virtual') await applyHw(hw.disp);
+      markZoom();
+    } catch (e) {}
   }
 });
 
@@ -677,8 +712,9 @@ const edCanvas = $('#edCanvas'), glc = document.createElement('canvas');
 async function openEditor(canvas, init = {}) {
   show('edit');
   if (!ed) ed = new Editor(glc);
-  E = { orig: canvas, ev: init.exposure || 0, params: {}, look: 'Natural', frame: 'None', caption: '', hist: [], fut: [], tab: init.tab || 'looks', rec: null, crop: null, recId: init.recId ?? null, saved: !!init.saved };
-  ed.setImage(canvas);
+  E = { orig: canvas, ev: init.exposure || 0, params: { ...(init.params || {}) }, look: init.look || 'Natural', frame: init.frame || 'None', caption: init.caption || '', hist: [], fut: [], tab: init.tab || 'looks', rec: null, crop: init.crop || null, recId: init.recId ?? null, editId: init.editId ?? null, saved: !!init.saved };
+  E.guided = init.crop && init.crop.i === 'guided' ? init.crop : null;
+  if (E.crop) applyCrop(); else ed.setImage(canvas);
   for (const x of $('#edTabs').children) x.classList.toggle('on', x.dataset.tab === E.tab);
   renderPreview(); renderTab(E.tab);
 }
@@ -801,6 +837,7 @@ async function recompose() {
       box.appendChild(b);
     };
     add('Original', null, -1);
+    if (E.guided) add('Your guided shot', E.guided, 'guided');
     shots.forEach((s, i) => add(`${s.title} · ${arName(s.ar)}`, s.crop, i));
   } catch (e) { console.error(e); P.innerHTML = '<p class="rec">Could not analyze this photo.</p>'; $('#edBusy').hidden = true; }
 }
@@ -827,9 +864,10 @@ async function autoLevel() {
   $('#edBusy').hidden = true;
 }
 $('#edClose').onclick = async () => {
-  const msg = E.saved ? 'Delete this photo from Your shots?' : 'Delete this capture? It will be removed from Your shots.';
+  const msg = E.saved ? 'Delete this photo (and its original) from Your shots?' : 'Delete this capture? It will be removed from Your shots.';
   if (!(await ask(msg))) return;
-  if (E.recId != null) { try { await store.del(E.recId); } catch (e) {} refreshThumb(); }
+  for (const id of [E.recId, E.editId]) if (id != null) { try { await store.del(id); } catch (e) {} }
+  refreshThumb();
   backToCam();
 };
 function backToCam() { if (stream) { show('cam'); layout(); } else show('start'); }
@@ -837,24 +875,31 @@ function backToCam() { if (stream) { show('cam'); layout(); } else show('start')
 // save (replaces the auto-saved original with the edited photo)
 async function toJpeg(canvas, q = 0.93) { return new Promise((r) => canvas.toBlob(r, 'image/jpeg', q)); }
 function thumbOf(c) { return scaled(c, 300).toDataURL('image/jpeg', 0.8); }
-$('#edSave').onclick = async () => {
-  $('#edBusy').hidden = false;
-  await sleep(30);
+// Save: everything up to the share sheet runs synchronously inside the tap, so iOS allows it —
+// one tap on Save → "Save Image". The untouched original stays in the app; the edit is a separate photo.
+$('#edSave').onclick = () => {
+  let out, blob;
   try {
-    const out = ed.export(P_(), E.frame, E.caption, 4096);
-    const blob = await toJpeg(out);
-    const rec = { blob, thumb: thumbOf(out), t: Date.now(), w: out.width, h: out.height, edited: true };
-    if (E.recId != null) rec.id = E.recId;
-    E.recId = await store.put(rec); E.saved = true;
-    $('#lastThumb').src = rec.thumb;
-    renderPreview();
-    $('#edBusy').hidden = true;
-    savedSheet(blob);
-  } catch (e) { console.error(e); $('#edBusy').hidden = true; toast('Save failed: ' + e.message); }
+    out = ed.export(P_(), E.frame, E.caption, 4096);
+    blob = new Blob([addExif(dataURLBytes(out.toDataURL('image/jpeg', 0.93)), out.width, out.height)], { type: 'image/jpeg' });
+  } catch (e) { console.error(e); toast('Save failed: ' + e.message); return; }
+  const file = new File([blob], `vantage-${Date.now()}.jpg`, { type: 'image/jpeg' });
+  let shared = false;
+  if (set.shareOnSave !== false && navigator.canShare && navigator.canShare({ files: [file] })) { shared = true; navigator.share({ files: [file] }).catch(() => {}); }
+  const thumb = scaledThumb(out);
+  const rec = { blob, thumb, t: Date.now(), w: out.width, h: out.height, edited: true, sourceId: E.recId, crop: E.crop, params: E.params, look: E.look, frame: E.frame, caption: E.caption, ev: E.ev };
+  if (E.editId != null) rec.id = E.editId;
+  store.put(rec).then(async (id) => {
+    E.editId = id; E.saved = true;
+    if (E.recId != null) { try { const o = await store.get(E.recId); if (o && !o.hidden) { o.hidden = true; await store.put(o); } } catch (e) {} }
+    $('#lastThumb').src = thumb; $('#lastThumb').hidden = false;
+  }).catch((e) => toast('Could not store in the app: ' + e.message));
+  renderPreview();
+  savedSheet(blob, shared);
 };
-function savedSheet(blob) {
+function savedSheet(blob, shared) {
   const P = $('#edPanel');
-  P.innerHTML = `<div class="adj" style="text-align:center"><p style="margin:6px 0 12px">Saved in Vantage ✓</p><div style="display:flex;gap:10px;justify-content:center;flex-wrap:wrap"><button id="shareBtn" class="primary">Save to Photos / Share</button><button id="doneBtn" class="ghost">Back to camera</button></div><p class="fine" style="margin:10px auto 0">In the share sheet choose “Save Image”.</p></div>`;
+  P.innerHTML = `<div class="adj" style="text-align:center"><p style="margin:6px 0 12px">Saved in Vantage ✓${shared ? ' — choose “Save Image” to add it to Photos' : ''}</p><div style="display:flex;gap:10px;justify-content:center;flex-wrap:wrap"><button id="shareBtn" class="primary">Save to Photos / Share</button><button id="doneBtn" class="ghost">Back to camera</button></div><p class="fine" style="margin:10px auto 0">In the share sheet choose “Save Image”.</p></div>`;
   $('#shareBtn').onclick = () => shareBlob(blob);
   $('#doneBtn').onclick = backToCam;
 }
@@ -870,7 +915,7 @@ async function shareBlob(blob) {
 }
 
 // ---------------- gallery ----------------
-async function refreshThumb() { try { const a = await store.all(); $('#lastThumb').src = a[0] ? a[0].thumb : ''; } catch (e) {} }
+async function refreshThumb() { try { const a = (await store.all()).filter((x) => !x.hidden); $('#lastThumb').src = a[0] ? a[0].thumb : ''; $('#lastThumb').hidden = !a[0]; } catch (e) {} }
 let galCur = null;
 function setGalImg(blob) { const v = $('#galView'); if (v.dataset.url) URL.revokeObjectURL(v.dataset.url); const u = blob ? URL.createObjectURL(blob) : ''; v.dataset.url = u; $('#galImg').src = u; }
 async function openGallery() {
@@ -878,6 +923,7 @@ async function openGallery() {
   const g = $('#galGrid'); g.innerHTML = '';
   let items = [];
   try { items = await store.all(); } catch (e) {}
+  items = items.filter((it) => !it.hidden);
   if (!items.length) { g.innerHTML = '<p>No shots yet. Take one!</p>'; return; }
   for (const it of items) {
     const b = document.createElement('button'); b.innerHTML = `<img src="${it.thumb}" alt="">`;
@@ -890,7 +936,11 @@ $('#btnGalleryStart').onclick = openGallery;
 $('#galBack').onclick = () => backToCam();
 $('#galClose').onclick = () => { setGalImg(null); $('#galView').hidden = true; };
 $('#galShare').onclick = () => galCur && shareBlob(galCur.blob);
-$('#galDel').onclick = async () => { if (!galCur || !(await ask('Delete this photo?'))) return; await store.del(galCur.id); setGalImg(null); $('#galView').hidden = true; openGallery(); refreshThumb(); };
+$('#galDel').onclick = async () => {
+  if (!galCur || !(await ask(galCur.sourceId != null ? 'Delete this photo and its original?' : 'Delete this photo?'))) return;
+  await store.del(galCur.id); if (galCur.sourceId != null) { try { await store.del(galCur.sourceId); } catch (e) {} }
+  setGalImg(null); $('#galView').hidden = true; openGallery(); refreshThumb();
+};
 async function blobToCanvas(blob) {
   const url = URL.createObjectURL(blob);
   try {
@@ -901,7 +951,14 @@ async function blobToCanvas(blob) {
     return c;
   } finally { URL.revokeObjectURL(url); }
 }
-$('#galEdit').onclick = async () => { if (!galCur) return; const c = await blobToCanvas(galCur.blob); setGalImg(null); $('#galView').hidden = true; openEditor(c, { recId: galCur.id, saved: true }); };
+$('#galEdit').onclick = async () => {
+  if (!galCur) return;
+  const it = galCur; let src = null;
+  if (it.sourceId != null) { try { src = await store.get(it.sourceId); } catch (e) {} }
+  setGalImg(null); $('#galView').hidden = true;
+  if (src) openEditor(await blobToCanvas(src.blob), { recId: src.id, editId: it.id, saved: true, crop: it.crop, params: it.params, look: it.look, frame: it.frame, caption: it.caption, exposure: it.ev });
+  else openEditor(await blobToCanvas(it.blob), { recId: it.id, saved: true });
+};
 
 // ---------------- import a photo ----------------
 $('#fileIn').onchange = async (e) => {

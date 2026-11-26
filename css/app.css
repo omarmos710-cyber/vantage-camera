@@ -85,7 +85,7 @@ svg{fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-l
 .side{position:absolute;right:12px;top:calc(var(--sat) + 64px);display:flex;flex-direction:column;gap:10px;z-index:4}
 
 /* sheets */
-.sheet{position:absolute;left:0;right:0;bottom:0;background:rgba(23,21,19,.97);border-radius:20px 20px 0 0;padding:12px 0 calc(var(--sab) + 14px);z-index:20;box-shadow:0 -10px 40px rgba(0,0,0,.5);max-height:48%;display:flex;flex-direction:column}
+.sheet{position:absolute;left:0;right:0;bottom:0;background:rgba(23,21,19,.97);border-radius:20px 20px 0 0;padding:12px 0 calc(var(--sab) + 14px);z-index:20;box-shadow:0 -10px 40px rgba(0,0,0,.5);max-height:46%;display:flex;flex-direction:column}
 .sheet.tall{max-height:78%}
 .sheet-head{display:flex;align-items:center;gap:10px;padding:2px 18px 10px}
 .sheet-head b{font-size:17px}
@@ -167,3 +167,9 @@ svg{fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-l
 .mbox p{margin:0 0 16px;font-size:16px}
 .mrow{display:flex;gap:10px;justify-content:center}
 .primary.danger{background:var(--bad);color:#fff}
+
+/* shot sheet sits above the shutter row so ✕, shutter and modes stay reachable */
+#shotSheet{bottom:calc(var(--sab) + 96px);border-radius:20px;left:8px;right:8px;max-height:44%}
+#shotSheet .shot small{display:-webkit-box;-webkit-line-clamp:4;-webkit-box-orient:vertical;overflow:hidden}
+#shotSheet .shot{flex:0 0 46%;max-width:210px}
+input,textarea{-webkit-user-select:text;user-select:text}

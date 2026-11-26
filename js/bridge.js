@@ -40,11 +40,16 @@ export class Track {
   }
   async _local() { if (!this.local) { const { Tracker } = await import('./tracker.js'); this.local = new Tracker(); } return this.local; }
   async init(img, region, start) {
+    // keep a copy so a main-thread tracker can take over if the worker dies mid-guide
+    this.last = { img: new ImageData(new Uint8ClampedArray(img.data), img.width, img.height), region, start };
     if (this.wk) { try { return await timeout(this.wk.call('init', { img, region, start }, [img.data.buffer]), 4000); } catch (e) { this.wk = null; } }
-    return (await this._local()).init(img, region, start);
+    return (await this._local()).init(this.last.img, region, start);
   }
-  async update(img, scale = 1) {
-    if (this.wk) { try { return await timeout(this.wk.call('update', { img, scale }, [img.data.buffer]), 4000); } catch (e) { this.wk = null; } }
-    return (await this._local()).update(img, scale);
+  async update(img, scale = 1, zf = 1) {
+    if (this.wk) {
+      try { return await timeout(this.wk.call('update', { img, scale, zf }, [img.data.buffer]), 4000); }
+      catch (e) { this.wk = null; const L = await this._local(); if (this.last) L.init(this.last.img, this.last.region, this.last.start); return { region: this.last ? { ...(this.last.start || this.last.region) } : null, trusted: false, lost: false, conf: 0 }; }
+    }
+    return (await this._local()).update(img, scale, zf);
   }
 }

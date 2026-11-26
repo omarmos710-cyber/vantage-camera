@@ -1,0 +1,36 @@
+// Minimal EXIF (date taken, software, size) so saved photos sort correctly in Photos.
+export function addExif(jpeg, w, h, date = new Date()) {
+  const ds = `${date.getFullYear()}:${String(date.getMonth() + 1).padStart(2, '0')}:${String(date.getDate()).padStart(2, '0')} ${String(date.getHours()).padStart(2, '0')}:${String(date.getMinutes()).padStart(2, '0')}:${String(date.getSeconds()).padStart(2, '0')}\0`;
+  const sw = 'Vantage\0';
+  const enc = (s) => Array.from(s, (c) => c.charCodeAt(0) & 255);
+  // TIFF (big-endian): header 8, IFD0 at 8 with 4 entries, ExifIFD after, then data
+  const ifd0N = 4, exifN = 3;
+  const ifd0Size = 2 + ifd0N * 12 + 4, exifSize = 2 + exifN * 12 + 4;
+  const exifOff = 8 + ifd0Size, dataOff = exifOff + exifSize;
+  const swOff = dataOff, dtOff = swOff + sw.length, dtoOff = dtOff + ds.length;
+  const total = dtoOff + ds.length;
+  const b = new Uint8Array(total), v = new DataView(b.buffer);
+  b.set([0x4d, 0x4d, 0, 42, 0, 0, 0, 8]);
+  let p = 8;
+  const entry = (tag, type, count, val, isShort) => { v.setUint16(p, tag); v.setUint16(p + 2, type); v.setUint32(p + 4, count); if (isShort) v.setUint16(p + 8, val); else v.setUint32(p + 8, val); p += 12; };
+  v.setUint16(p, ifd0N); p += 2;
+  entry(0x0112, 3, 1, 1, true);            // Orientation = normal
+  entry(0x0131, 2, sw.length, swOff);      // Software
+  entry(0x0132, 2, ds.length, dtOff);      // DateTime
+  entry(0x8769, 4, 1, exifOff);            // Exif IFD pointer
+  v.setUint32(p, 0); p += 4;
+  v.setUint16(p, exifN); p += 2;
+  entry(0x9003, 2, ds.length, dtoOff);     // DateTimeOriginal
+  entry(0xa002, 4, 1, w);                  // PixelXDimension
+  entry(0xa003, 4, 1, h);                  // PixelYDimension
+  v.setUint32(p, 0); p += 4;
+  b.set(enc(sw), swOff); b.set(enc(ds), dtOff); b.set(enc(ds), dtoOff);
+  const app1Len = 2 + 6 + total;
+  const app1 = new Uint8Array(2 + app1Len);
+  app1.set([0xff, 0xe1, app1Len >> 8, app1Len & 255, 0x45, 0x78, 0x69, 0x66, 0, 0]); app1.set(b, 10);
+  // insert right after SOI (skip an existing APP0/JFIF is fine to keep)
+  const out = new Uint8Array(jpeg.length + app1.length);
+  out.set(jpeg.subarray(0, 2)); out.set(app1, 2); out.set(jpeg.subarray(2), 2 + app1.length);
+  return out;
+}
+export function dataURLBytes(url) { const s = atob(url.slice(url.indexOf(',') + 1)), a = new Uint8Array(s.length); for (let i = 0; i < s.length; i++) a[i] = s.charCodeAt(i); return a; }

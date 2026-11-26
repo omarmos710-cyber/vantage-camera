@@ -203,6 +203,16 @@ function matchFigure(q, lm, aspect, mirrored) {
     tot += hsc * hw; wsum += hw;
     if (Math.abs(hd) > 8) { failed = true; if (!worst || worst.wt < 3) worst = { part: 'head', diff: hd, wt: 3 }; }
   }
+  // seated poses: thighs point at the camera, so they look short — a standing person fails this
+  if (q.thK < 0.6 && vis(lh) && vis(rh)) {
+    const K1 = P(25), K2 = P(26);
+    if (vis(K1) && vis(K2)) {
+      const hx = (lh.x + rh.x) / 2, hy = (lh.y + rh.y) / 2, sx = (ls && rs) ? (ls.x + rs.x) / 2 : hx, sy = (ls && rs) ? (ls.y + rs.y) / 2 : hy - 0.2;
+      const torso = Math.hypot(sx - hx, sy - hy) || 1, thigh = (Math.hypot(K1.x - lh.x, K1.y - lh.y) + Math.hypot(K2.x - rh.x, K2.y - rh.y)) / 2 / torso;
+      const ssc = Math.max(0, Math.min(1, 1 - (thigh - 0.45) / 0.25)); tot += ssc * 2; wsum += 2;
+      if (thigh > 0.62) { failed = true; worst = { part: 'sit', diff: 1, wt: 9 }; }
+    }
+  }
   if (seen < 3) return { score: 0, ok: false, hint: 'Show the whole body in the frame' };
   const score = wsum ? tot / wsum : 0;
   const ok = score >= 0.86 && !failed;
@@ -217,6 +227,7 @@ function matchFigure(q, lm, aspect, mirrored) {
       shin: `${up ? 'Bend' : 'Straighten'} the knee on the ${where}`,
       lean: `Lean ${worst.diff > 0 ? 'left' : 'right'} a little`,
       turn: 'Turn the shoulders away from the camera',
+      sit: 'Sit down for this pose',
       head: `Tilt the head ${worst.diff < 0 ? 'to the right' : 'to the left'} a little`,
     }[worst.part] || hint;
   }

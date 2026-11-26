@@ -26,3 +26,12 @@ Your photos stay in the app (IndexedDB) until you share/save them to Photos. The
 - Strict pose matching per joint incl. lean, turn, head tilt; couples/groups check everyone.
 - Every capture is auto-saved; delete asks first. Landscape formats (4:3, 3:2, 16:9).
 - Lens detection by capability (works on any iPhone language).
+
+## Round 2
+- Correct sensor physics: pitch sign and level arrows verified with simulated gravity; overhead food check now works.
+- Vanishing-point advice says *turn* (orientation moves the vanishing point), then step onto the centre line.
+- Zoom model supports both WebKit conventions (zoom = displayed factor with min 0.5, and the older 1 = ultra-wide).
+- Story subjects (boat, kite, dog…) beat anonymous textures; dog/cat/squirrel/butterfly family fixed by the classifier; groups of people become one subject; one-point perspective scenes lead with Leading lines; food and pets get the whole subject first.
+- Tracker: needs 3 trusted frames + context match before "Ready", ignores sudden jumps, widens the lens automatically when a shot is too tight, and survives a worker crash.
+- Capture keeps the full frame; the guided composition is a reversible crop. Saving never overwrites the original, adds EXIF date, and opens the share sheet in the same tap (one tap → "Save Image").
+- Shot sheet floats above the shutter with its own ✕; shutter click sound on iPhone; seated poses check the legs; up to 6 people for pose matching.

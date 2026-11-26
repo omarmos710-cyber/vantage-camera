@@ -27,7 +27,23 @@ function resampleWindow(G, wx, wy, ww, wh, nw, nh) {
   return out;
 }
 
+const CW = 24;
+function normPatch(p) { let m = 0; for (const x of p) m += x; m /= p.length; let s = 0; for (let i = 0; i < p.length; i++) { p[i] -= m; s += p[i] * p[i]; } return Math.sqrt(s) || 1; }
 export class Tracker {
+  // wider context (2× the shot) — checks that the surroundings match too, so look-alike textures can't fool the lock
+  _context(G, r) {
+    const cx = r.x + r.w / 2, cy = r.y + r.h / 2, w = r.w * 2, h = r.h * 2;
+    const ch = Math.max(8, Math.round(CW * (h * G.h) / (w * G.w)));
+    const p = resampleWindow(G, cx - w / 2, cy - h / 2, w, h, CW, ch);
+    return { p, n: normPatch(p), ch };
+  }
+  _ctxScore(G, r) {
+    if (!this.ctx) return 1;
+    const c = this._context(G, r);
+    if (c.ch !== this.ctx.ch) return 1;
+    let s = 0; for (let i = 0; i < c.p.length; i++) s += c.p[i] * this.ctx.p[i];
+    return s / (c.n * this.ctx.n);
+  }
   init(img, region, start) {
     const G = toGray(img);
     this.ph = Math.max(10, Math.min(64, Math.round(PW * (region.h * G.h) / (region.w * G.w))));
@@ -38,13 +54,16 @@ export class Tracker {
     this.texture = Math.sqrt(s / p.length); // template contrast (grey levels)
     this.srcPx = region.w * G.w;
     this.patch = p;
+    this.ctx = this._context(G, region);
     this.region = { ...(start || region) };
-    this.conf = 1; this.margin = 1; this.bad = 0;
+    this.conf = 1; this.margin = 1; this.bad = 0; this.streak = 1;
     return { texture: this.texture };
   }
-  update(img, scaleHint = 1) {
+  // zf: the camera zoomed by this factor (about the frame centre) since the last frame
+  update(img, scaleHint = 1, zf = 1) {
     const G = toGray(img);
     const prev = this.region;
+    if (zf !== 1) { prev.x = (prev.x - 0.5) * zf + 0.5; prev.y = (prev.y - 0.5) * zf + 0.5; prev.w *= zf; prev.h *= zf; this.bad = Math.max(this.bad, 1); }
     if (scaleHint !== 1) { const cx = prev.x + prev.w / 2, cy = prev.y + prev.h / 2; prev.w *= scaleHint; prev.h *= scaleHint; prev.x = cx - prev.w / 2; prev.y = cy - prev.h / 2; }
     const searching = this.bad > 3;
     const scales = searching ? [0.8, 1, 1.25] : [0.94, 1, 1.06];
@@ -97,13 +116,17 @@ export class Tracker {
       const score = lb.c - Math.abs(Math.log(k)) * 0.25;
       if (!best || score > best.score) best = { score, raw: lb.c, margin, region: { x: wx + (lb.x / nw) * ww, y: wy + (lb.y / nh) * wh, w: rw, h: rh } };
     }
-    const trusted = best && best.raw > 0.55 && best.margin > 0.06;
+    let trusted = best && best.raw > 0.55 && best.margin > 0.06;
+    if (trusted) { const cs = this._ctxScore(G, best.region); best.ctx = cs; if (cs < 0.45) trusted = false; }
+    // a confident lock that suddenly jumps more than half a shot-width is treated as suspect
+    if (trusted && this.streak > 0) { const r = best.region, jx = Math.abs(r.x + r.w / 2 - (prev.x + prev.w / 2)) / prev.w, jy = Math.abs(r.y + r.h / 2 - (prev.y + prev.h / 2)) / prev.h; if (Math.max(jx, jy) > 0.5) trusted = false; }
     if (best && best.raw > 0.45 && (trusted || this.bad < 2)) {
       const a = trusted ? 0.7 : 0.35, r = best.region;
       this.region = { x: prev.x * (1 - a) + r.x * a, y: prev.y * (1 - a) + r.y * a, w: prev.w * (1 - a) + r.w * a, h: prev.h * (1 - a) + r.h * a };
     }
     this.conf = best ? best.raw : 0; this.margin = best ? best.margin : 0;
     this.bad = trusted ? 0 : this.bad + 1;
-    return { region: { ...this.region }, conf: this.conf, margin: this.margin, trusted, lost: this.bad > 4, weak: this.texture < 6 || this.srcPx < 14 };
+    this.streak = trusted ? (this.streak || 0) + 1 : 0;
+    return { region: { ...this.region }, conf: this.conf, margin: this.margin, trusted, steady: this.streak >= 3, lost: this.bad > 4, weak: this.texture < 6 || this.srcPx < 14 };
   }
 }

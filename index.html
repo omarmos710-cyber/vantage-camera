@@ -70,7 +70,7 @@
       <button data-mode="coach">Coach</button>
     </div>
     <footer class="shutterbar">
-      <button id="btnGallery" class="thumb" aria-label="Your shots"><img id="lastThumb" alt=""></button>
+      <button id="btnGallery" class="thumb" aria-label="Your shots"><img id="lastThumb" alt="" hidden></button>
       <button id="btnShutter" class="shutter" aria-label="Take photo"><i></i></button>
       <button id="btnScan" class="scan" aria-label="Find the best shot"><svg viewBox="0 0 24 24"><path d="M12 2l1.8 5.6L19.5 9l-5.7 1.6L12 16l-1.8-5.4L4.5 9l5.7-1.4z"/><path d="M19 15l.8 2.2L22 18l-2.2.8L19 21l-.8-2.2L16 18l2.2-.8z"/></svg></button>
       <button id="btnCancel" class="scan cancel" aria-label="Cancel" hidden><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></svg></button>
@@ -82,7 +82,7 @@
 
     <!-- shot picker -->
     <div id="shotSheet" class="sheet" hidden>
-      <div class="sheet-head"><b>Best shots here</b><span id="sceneTag"></span></div>
+      <div class="sheet-head"><b>Best shots here</b><span id="sceneTag"></span><button id="shotClose" class="icon sm" aria-label="Close"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></svg></button></div>
       <div id="shotList" class="hscroll"></div>
       <div id="adviceList"></div>
     </div>
@@ -103,7 +103,8 @@
         <label><input type="checkbox" data-t="coach" checked> Live coaching tips</label>
         <label><input type="checkbox" data-t="autoshoot"> Auto-capture when framed</label>
         <label><input type="checkbox" data-t="fullres"> Keep full frame (no auto-crop)</label>
-        <label><input type="checkbox" data-t="sound" checked> Shutter haptic/sound</label>
+        <label><input type="checkbox" data-t="sound" checked> Shutter click sound</label>
+        <label><input type="checkbox" data-t="shareOnSave" checked> Open “Save to Photos” when I tap Save</label>
       </div>
       <p class="fine">Swipe up/down on the viewfinder for exposure. Pinch to zoom. Tap to focus.</p>
     </div>

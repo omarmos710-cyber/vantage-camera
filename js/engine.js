@@ -155,7 +155,7 @@ function vanishingPoint(lines, w, h) {
   if (support.length < 3) return null;
   const strength = support.reduce((a, l) => a + l.len, 0) / Math.hypot(w, h);
   const pos = support.filter((l) => segAngle(l) > 0).length, neg = support.length - pos;
-  const valid = strength > 1.2 && support.length >= 5 && Math.min(pos, neg) >= 2;
+  const valid = strength > 0.7 && support.length >= 4 && Math.min(pos, neg) >= 1;
   return { x: best.x / w, y: best.y / h, support, strength, valid };
 }
 function intersect(a, b) {
@@ -347,7 +347,7 @@ export function analyze(img, ai = {}, opts = {}) {
   // --- scene classification ---
   const labels = [...(ai.scene || []), ...(ai.objects || []).map((o) => ({ label: o.label, score: o.score * 0.8 }))];
   const persons = buildPeople(ai);
-  const bigPerson = persons.some((p) => !p.inferred && (p.box.w * p.box.h > 0.05 || (p.face && p.face.box.h > 0.08)) && p.score > 0.45) || persons.some((p) => p.inferred && p.face && p.face.score > 0.9 && p.face.box.h > 0.1);
+  const bigPerson = persons.some((p) => (p.face || p.pose) && !p.inferred && (p.box.w * p.box.h > 0.05 || (p.face && p.face.box.h > 0.08)) && p.score > 0.45) || persons.some((p) => p.inferred && p.face && p.face.score > 0.9 && p.face.box.h > 0.1);
   const scores = {
     portrait: bigPerson ? 2 : persons.length ? 0.6 : 0,
     food: vocabScore(labels, VOCAB.food) * 1.4,
@@ -360,7 +360,10 @@ export function analyze(img, ai = {}, opts = {}) {
   };
   let sceneType = Object.entries(scores).sort((a, b) => b[1] - a[1])[0];
   sceneType = sceneType[1] > 0.12 ? sceneType[0] : 'still';
-  const indoor = (scores.interior + scores.food * 0.5) > (scores.landscape + scores.street + scores.architecture * 0.5) && blueSky / n < 0.03;
+  let green = 0; for (let y = Math.floor(h * 0.5); y < h; y++) for (let x = 0; x < w; x++) { const i = y * w + x; if (F.A[i] < -12 && F.C[i] > 18 && F.L[i] > 20) green++; }
+  const greenFrac = green / (n * 0.5);
+  const outdoorScore = scores.landscape + scores.street + scores.architecture * 0.5;
+  const indoor = scores.interior > 2 * outdoorScore + 0.2 ? true : (scores.interior + scores.food * 0.5) > outdoorScore && blueSky / n < 0.04 && greenFrac < 0.3;
 
   // --- subjects ---
   const subjects = buildSubjects(ctx, ai, persons);
@@ -451,14 +454,16 @@ const GOOD = {
   daisy: 'daisy', 'tabby': 'cat', 'tiger cat': 'cat', 'Persian cat': 'cat', 'Siamese cat': 'cat', 'Egyptian cat': 'cat', 'golden retriever': 'dog', 'Labrador retriever': 'dog', 'German shepherd': 'dog', pug: 'dog', 'Chihuahua': 'dog', 'Pomeranian': 'dog', hen: 'hen', cock: 'rooster', peacock: 'peacock', flamingo: 'flamingo', goldfish: 'goldfish', macaw: 'parrot', horse: 'horse', 'sorrel': 'horse', camel: 'camel',
 };
 const GOODL = Object.fromEntries(Object.entries(GOOD).filter(([k, v]) => v).map(([k, v]) => [k.toLowerCase(), v]));
+const STRICT = { fountain: 0.6, volcano: 0.65, valley: 0.55, alp: 0.5, cliff: 0.55, lakeside: 0.5, seashore: 0.5, sandbar: 0.55, promontory: 0.55, 'coral reef': 0.6, dome: 0.55, palace: 0.55, castle: 0.55, church: 0.5, mosque: 0.55, obelisk: 0.6, 'triumphal arch': 0.6, pier: 0.55, beacon: 0.55 };
 export function trustedLabel(raw, score, sub) {
   const k = String(raw).split(',')[0].trim().toLowerCase();
   const v = GOODL[k];
   if (!v) return null;
-  return score >= (sub && sub.type === 'object' ? 0.5 : 0.35) ? v : null;
+  return score >= Math.max(STRICT[k] || 0, sub && sub.type === 'object' ? 0.5 : 0.35) ? v : null;
 }
 export function regionLabelOk(raw, score, sub) { return !!trustedLabel(raw, score, sub); }
-const TYPE_BONUS = { person: 1.7, animal: 1.5, object: 1, salient: 1, group: 1.1 };
+const TYPE_BONUS = { person: 1.7, animal: 1.6, object: 1, salient: 1, group: 1.1 };
+const STORY = ['boat', 'kite', 'bicycle', 'motorcycle', 'car', 'bus', 'train', 'airplane', 'umbrella', 'bench', 'horse', 'surfboard', 'skateboard', 'frisbee', 'sports ball', 'clock', 'vase', 'potted plant', 'cup', 'wine glass', 'cake', 'pizza', 'donut', 'sandwich', 'bowl', 'teddy bear', 'book', 'guitar'];
 const ANIMALS = ['cat', 'dog', 'bird', 'horse', 'sheep', 'cow', 'elephant', 'bear', 'zebra', 'giraffe'];
 
 function buildSubjects(ctx, ai, persons) {
@@ -470,6 +475,9 @@ function buildSubjects(ctx, ai, persons) {
   persons.forEach((p, i) => {
     const a = p.box.w * p.box.h;
     if ((p.score < 0.45 && a < 0.04 && !p.face) || a < 0.004) return;
+    const v = (j) => p.pose && p.pose[j] && (p.pose[j].visibility ?? 1) > 0.5;
+    p.portraitable = !!(p.face || (v(0) && v(11) && v(12)));
+    if (!p.portraitable) return; // just hands/arms in the frame (food shots, cheers…) — not a portrait subject
     subs.push({ id: 'p' + i, type: 'person', label: 'person', box: p.box, person: p, sem: 0.5 + p.score });
   });
   // objects, grouped by label when repeated
@@ -550,15 +558,24 @@ function buildSubjects(ctx, ai, persons) {
     const a = s.box.w * s.box.h;
     const mass = rsum(IS, w, h, s.box.x * w, s.box.y * h, (s.box.x + s.box.w) * w, (s.box.y + s.box.h) * h) / (Sst.mean * w * h + 1e-6);
     const edge = (s.box.x < 0.02 || s.box.x + s.box.w > 0.98 ? 0.85 : 1) * (s.box.y < 0.02 || s.box.y + s.box.h > 0.98 ? 0.9 : 1);
-    s.weight = Math.pow(s.density, 0.45) * Math.pow(Math.min(mass, 0.5) * 4, 0.45) * sizePrior(a) * edge * (TYPE_BONUS[s.type] || 1) * (0.5 + s.sem);
+    const story = s.type === 'object' && STORY.includes(s.rawLabel) && s.score >= 0.45 ? 2.2 : 1;
+    s.weight = Math.pow(s.density, 0.45) * Math.pow(Math.min(mass, 0.5) * 4, 0.45) * Math.max(sizePrior(a), story > 1 ? 0.9 : 0) * edge * (TYPE_BONUS[s.type] || 1) * story * (0.5 + s.sem);
+  }
+  // a group of people is one subject for a photographer
+  const allP = subs.filter((s) => s.type === 'person');
+  const bigA = Math.max(0, ...allP.map((q) => q.box.w * q.box.h));
+  const ppl = allP.filter((q) => q.box.w * q.box.h >= bigA * 0.25); // people of comparable size form a group; tiny bystanders don't
+  if (ppl.length >= 2) {
+    let u = ppl[0].box; for (const q of ppl) u = union(u, q.box);
+    if (u.w * u.h < 0.9) subs.push({ id: 'crowd', type: 'group', label: 'group', box: u, centroid: { x: u.x + u.w / 2, y: u.y + u.h * 0.4 }, weight: Math.max(...ppl.map((q) => q.weight)) * 1.15, texture: 1, density: 1, people: ppl.length, named: true });
   }
   // interaction groups: main person + nearby object (ball, guitar, cup…)
-  const ps = subs.filter((s) => s.type === 'person').sort((a, b) => b.weight - a.weight)[0];
+  const ps = ppl.length >= 2 ? null : allP.sort((a, b) => b.weight - a.weight)[0];
   if (ps) {
     const near = subs.filter((s) => (s.type === 'object' || s.type === 'animal') && gapBetween(s.box, ps.box) < 0.05 && s.box.w * s.box.h < ps.box.w * ps.box.h * 0.5).sort((a, b) => b.weight - a.weight)[0];
     if (near) {
       const u = union(ps.box, near.box);
-      subs.push({ id: 'x', type: 'group', label: `${ps.label} with ${near.label}`, box: u, centroid: { x: u.x + u.w / 2, y: u.y + u.h / 2 }, weight: ps.weight * 1.05, texture: 1, density: 1, interaction: true, members: [ps, near] });
+      subs.push({ id: 'x', type: 'group', label: `${ps.label} with ${near.label}`, box: u, centroid: { x: u.x + u.w / 2, y: u.y + u.h / 2 }, weight: ps.weight * 1.05, texture: 1, density: 1, interaction: true, named: true, members: [ps, near] });
     }
   }
   subs.sort((a, b) => b.weight - a.weight);
@@ -727,7 +744,7 @@ export function compose(A, opts = {}) {
     const pl = centred ? ALLP : THIRDS;
     const r = searchShot(A, { box: s.box, subject: s, ideal, weights: W_HERO, requireInc: true }, centred ? { x: s.box.x + s.box.w / 2, y: anchor.y } : anchor, pl, widthsAround(cw0, A));
     if (r && centred && r.point === 'center') r.score *= 1.04;
-    if (r) shots.push({ ...r, kind: s.colorPop ? 'color' : s.interaction ? 'action' : 'hero', subject: s, label: s.label });
+    if (r) shots.push({ ...r, kind: s.colorPop ? 'color' : s.interaction ? 'action' : s.id === 'crowd' ? 'crowd' : 'hero', subject: s, label: s.label });
   }
   // 2. Detail shots on textured subjects
   for (const s of subs.filter((s) => s.texture > 1.3 && s.box.w * s.box.h > 0.05 && s.weight > 0.6 && ['object', 'salient', 'animal'].includes(s.type)).slice(0, 1)) {
@@ -789,14 +806,14 @@ export function compose(A, opts = {}) {
     if (best) shots.push({ ...best, kind: 'symmetry', label: 'symmetry' });
   }
   // 5. Leading lines / vanishing point
-  if (A.vp && A.vp.valid && A.vp.x > 0.05 && A.vp.x < 0.95 && A.vp.y > 0.05 && A.vp.y < 0.95) {
+  if (A.vp && A.vp.valid && ['interior', 'architecture', 'street', 'landscape'].includes(A.sceneType) && A.vp.x > 0.05 && A.vp.x < 0.95 && A.vp.y > 0.05 && A.vp.y < 0.95) {
     const vp = A.vp, segLen = (c) => {
       let tot = 0, inside = 0;
       for (const l of vp.support) { tot += l.len; inside += clipLen(l, c, A.w, A.h); }
       return tot ? inside / tot : 0;
     };
     const r = searchShot(A, { box: { x: vp.x - 0.02, y: vp.y - 0.02, w: 0.04, h: 0.04 }, ideal: 0.004, sizeSigma: 5, weights: { place: 2, lines: 2.5, border: 0.8, horizon: 0.4, expo: 0.4 }, extra: (c) => ({ lines: segLen(c) }) }, vp, ['center', 'upper third', 'upper-left third', 'upper-right third', 'golden point (upper-left)', 'golden point (upper-right)'], [maxW, maxW * 0.85, maxW * 0.7, maxW * 0.58]);
-    if (r) shots.push({ ...r, score: r.score * (0.75 + Math.min(0.35, vp.strength)), kind: 'lines', label: 'leading lines' });
+    if (r && r.comp.lines >= 0.55) shots.push({ ...r, score: r.score * (0.75 + Math.min(0.35, vp.strength)), kind: 'lines', label: 'leading lines' });
   }
   // 6. Wide / establishing
   {
@@ -829,17 +846,26 @@ export function compose(A, opts = {}) {
   if (A.sceneType === 'landscape') { prior.wide = 1.12; prior.minimal = 1.05; }
   if (A.sceneType === 'portrait') { prior.headshot = 1.15; prior.half = 1.12; prior.lines = 0.7; prior.symmetry = 0.8; prior.detail = 0.75; }
   if (A.sceneType === 'architecture') { prior.hero = 0.9; prior.wide = 1.12; }
+  if (A.sceneType === 'food' || A.sceneType === 'animal') { prior.hero = 1.15; prior.action = 1.15; prior.detail = 0.6; prior.lines = 0.5; prior.symmetry = 0.7; prior.minimal = 0.85; }
   if (A.sceneType === 'food' || A.sceneType === 'still') { prior.hero = 1.1; prior.detail = 1.08; }
-  prior.action = 1.12;
-  for (const s of shots) s.final = s.score * (prior[s.kind] || 1) * (s.subject ? 0.45 + 0.55 * Math.min(1, s.subject.weight) : 0.85);
+  prior.action = 1.12; prior.crowd = 1.15;
+  if (A.vp && A.vp.valid && Math.abs(A.vp.x - 0.5) < 0.12 && ['interior', 'architecture', 'street'].includes(A.sceneType)) prior.lines = 1.22; // a centred one-point perspective is the shot
+  if (A.sceneType === 'food') prior.detail = 0.5;
+  const storyScene = ['landscape', 'street', 'animal', 'portrait'].includes(A.sceneType);
+  for (const s of shots) {
+    s.final = s.score * (prior[s.kind] || 1) * (s.subject ? 0.45 + 0.55 * Math.min(1, s.subject.weight) : 0.85);
+    // a recognisable subject (boat, kite, dog…) beats an anonymous texture in story scenes
+    if (s.subject && storyScene) s.final *= s.subject.named || s.subject.type === 'person' || s.subject.type === 'animal' ? 1.12 : 0.9;
+  }
   shots.sort((a, b) => b.final - a.final);
+  for (let i = shots.length - 1; i >= 0; i--) if (shots[i].final < 0.3 && i > 0) shots.splice(i, 1);
   // diversity
   const out = [];
   for (const s of shots) {
     if (out.some((o) => iou(o.crop, s.crop) > 0.72 || (o.kind === s.kind && o.subject && o.subject === s.subject))) continue;
     out.push(s); if (out.length >= (opts.max || 6)) break;
   }
-  out.forEach((s, i) => { s.id = i; s.title = shotTitle(s); s.tip = shotTip(s, A); s.zoom = 1 / s.crop.w; });
+  out.forEach((s, i) => { s.id = i; s.title = shotTitle(s, A); s.tip = shotTip(s, A); s.zoom = 1 / s.crop.w; });
   return out;
 }
 function clipLen(l, c, w, h) {
@@ -849,18 +875,19 @@ function clipLen(l, c, w, h) {
   return l.len * inside / (N + 1);
 }
 const cap = (s) => s.charAt(0).toUpperCase() + s.slice(1);
-function shotTitle(s) {
+function shotTitle(s, A) {
   const named = s.subject ? s.subject.named || s.subject.type === 'person' || s.subject.interaction : false;
-  const L = named ? cap(s.label || 'subject') : describe(s.subject);
-  if (s.kind === 'detail' && !named) return 'Ornate detail';
-  return { action: L, hero: L, detail: `${L} · detail`, color: `${L} · color pop`, headshot: 'Portrait · head & shoulders', half: 'Portrait · half body', full: 'Portrait · full body', environment: 'Environmental portrait', symmetry: 'Perfect symmetry', lines: 'Leading lines', wide: 'The whole scene', minimal: `${L} · negative space` }[s.kind] || L;
+  const L = named ? cap(s.label || 'subject') : describe(s.subject, A);
+  if (s.kind === 'detail' && !named) return A && ['interior', 'architecture'].includes(A.sceneType) ? 'Ornate detail' : 'Close-up detail';
+  return { crowd: s.subject?.people === 2 ? 'The pair' : `Group of ${s.subject?.people || ''}`.trim(), action: L, hero: L, detail: `${L} · detail`, color: `${L} · color pop`, headshot: 'Portrait · head & shoulders', half: 'Portrait · half body', full: 'Portrait · full body', environment: 'Environmental portrait', symmetry: 'Perfect symmetry', lines: 'Leading lines', wide: 'The whole scene', minimal: `${L} · negative space` }[s.kind] || L;
 }
 // honest, descriptive name for things the AI can't name with confidence
-function describe(sub) {
+function describe(sub, A) {
   if (!sub) return 'Focal point';
   const c = sub.centroid || { x: 0.5, y: 0.5 };
   const where = (c.y < 0.33 ? 'top' : c.y > 0.67 ? 'bottom' : '') + (c.x < 0.33 ? (c.y < 0.33 || c.y > 0.67 ? ' left' : 'left') : c.x > 0.67 ? (c.y < 0.33 || c.y > 0.67 ? ' right' : 'right') : '');
-  const kind = sub.label === 'light' ? 'Glowing light' : sub.colorPop ? 'Color accent' : sub.type === 'group' ? cap(sub.label) : sub.texture > 1.8 ? 'Ornate piece' : sub.texture < 0.6 ? 'Clean shape' : 'Focal point';
+  const ornate = A && ['interior', 'architecture'].includes(A.sceneType);
+  const kind = sub.label === 'light' ? 'Glowing light' : sub.colorPop ? 'Color accent' : sub.type === 'group' ? cap(sub.label) : sub.texture > 1.8 ? (ornate ? 'Ornate piece' : 'Textured detail') : sub.texture < 0.6 ? 'Clean shape' : 'Focal point';
   return where.trim() ? `${kind} · ${where.trim()}` : kind;
 }
 function shotTip(s, A) {
@@ -869,6 +896,7 @@ function shotTip(s, A) {
   const hz = s.comp.horizon != null && A.horizon ? (s.comp.anchorIn ? '' : '') + ` Horizon sits on a third line.` : '';
   const edge = s.comp.border < 0.55 ? ' Watch the edges — keep them clean.' : '';
   switch (s.kind) {
+    case 'crowd': return 'Everyone in, faces on the upper third, a little air at the edges — shoot a burst for open eyes.';
     case 'action': return `Keep both in the frame and leave space where the action is heading.`;
     case 'hero': return `Put the ${l} on the ${pt}; give it room to breathe.${hz}${edge}`;
     case 'color': return `Let the ${l} be the only strong color — put it on the ${pt}.`;
@@ -932,8 +960,20 @@ export function liveMetrics(img) {
 export function labelSubjects(A, classify) {
   for (const s of A.subjects.slice(0, 6)) {
     if (s.type === 'person' || s.type === 'group') continue;
+    if (s.type === 'object' && s.score >= 0.5) continue; // detector is confident — keep its name
     const r = classify(s.box); if (!r) continue;
-    for (const c of r.all || [r]) { const t = trustedLabel(c.label, c.score, s); if (t) { s.label = t; s.cls = c; s.named = true; break; } }
+    if (s.type === 'animal') {
+      const fam = (r.all || [r]).map((c) => ({ f: animalFamily(c.label), c })).find((x) => x.f && x.c.score > 0.2);
+      if (fam && fam.f !== s.label && (fam.c.score > 0.35 || fam.c.score > (s.score || 0) * 0.5)) { s.label = fam.f; s.named = true; }
+      continue;
+    }
+    const coco = A.subjects.find((o) => (o.type === 'object' || o.type === 'animal') && o !== s && o.score >= 0.4 && iou(o.box, s.box) > 0.3);
+    for (const c of r.all || [r]) {
+      const t = trustedLabel(c.label, c.score, s);
+      if (!t) continue;
+      if (coco && ANIMALS.includes(coco.rawLabel) && t !== niceLabel(coco.rawLabel)) { s.label = niceLabel(coco.rawLabel); s.named = true; break; } // e.g. detector "dog" beats classifier "cat"
+      s.label = t; s.cls = c; s.named = true; break;
+    }
   }
   for (const s of A.subjects) if (s.interaction) s.label = `${s.members[0].label} with ${s.members[1].label}`;
 }
@@ -971,13 +1011,15 @@ export function suggestMoves(A, sensors = {}, shots = []) {
   // background merges with head
   for (const p of A.persons.slice(0, 1)) if (p.face) {
     const fb = p.face.box;
-    const above = dens(fb.x, Math.max(0, fb.y - fb.h * 1.2), fb.w, fb.h * 1.1), L = dens(Math.max(0, fb.x - fb.w * 2), fb.y - fb.h, fb.w * 1.5, fb.h * 2), R = dens(fb.x + fb.w * 1.5, fb.y - fb.h, fb.w * 1.5, fb.h * 2);
-    if (above > A.ctx.edgeMean * 2.2) add('merge', `Something busy sits right behind the head — step ${L < R ? 'right' : 'left'} a little (the background shifts the other way).`, 0.95, L < R ? 'right' : 'left');
+    const ay = fb.y - fb.h * 1.9, ah = fb.h * 1.1;
+    const above = ay > 0 ? dens(fb.x - fb.w * 0.2, ay, fb.w * 1.4, ah) : 0, L = dens(Math.max(0, fb.x - fb.w * 2), fb.y - fb.h, fb.w * 1.5, fb.h * 2), R = dens(fb.x + fb.w * 1.5, fb.y - fb.h, fb.w * 1.5, fb.h * 2);
+    if (above > A.ctx.edgeMean * 2.6 && above > 0.12) add('merge', `Something busy sits right behind the head — step ${L < R ? 'right' : 'left'} a little (the background shifts the other way).`, 0.95, L < R ? 'right' : 'left');
     const lum = meanIn(A.ctx.F.L, w, h, fb);
     if (lum < A.exposure.mean - 18 && A.exposure.clipHi > 0.02) add('backlit', 'The face is backlit — walk around so the light falls on the face (light beside you).', 0.85, 'around');
   }
+  for (const p of A.persons.slice(0, 1)) if (p.face && !p.face.derived && p.face.box.h > 0.38) add('tooclose', 'You are very close — step back a little for a classic head-and-shoulders portrait (and less nose distortion).', 0.75, 'back');
   // low subjects: get down to their level
-  if (top && (top.type === 'animal' || (top.type === 'object' && /cat|dog|bird|flower|plant/.test(top.label))) && top.box.y + top.box.h / 2 > 0.55) add('low', `Get down to the ${name}'s eye level — crouch until the camera is at its height.`, 0.85, 'down');
+  if (top && top.type === 'animal' && top.box.y + top.box.h / 2 > 0.5 && (sensors.pitch == null || sensors.pitch < -12)) add('low', `Get down to the ${name}'s eye level — crouch until the camera is at its height.`, 0.85, 'down');
   // food: angle advice using the phone's tilt
   if (A.sceneType === 'food') {
     const flat = A.subjects.some((s) => /plate|pizza|bowl|cake|dining table|table/.test(s.rawLabel || s.label || ''));
@@ -989,7 +1031,8 @@ export function suggestMoves(A, sensors = {}, shots = []) {
   // nearly symmetric — move to centre the axis
   if ((A.sceneType === 'interior' || A.sceneType === 'architecture') && A.sym.raw > 0.62 && Math.abs(A.sym.x - 0.5) > 0.04) add('symcenter', `This space is almost symmetric — step ${A.sym.x < 0.5 ? 'left' : 'right'} until its center line is in the middle of the frame.`, 0.75, A.sym.x < 0.5 ? 'left' : 'right');
   // one-point perspective
-  if (A.vp && A.vp.valid && ['interior', 'architecture', 'street', 'landscape'].includes(A.sceneType) && Math.abs(A.vp.x - 0.5) > 0.12 && A.vp.y > 0.15 && A.vp.y < 0.85) add('vp', `Lines converge to the ${A.vp.x < 0.5 ? 'left' : 'right'} — step ${A.vp.x < 0.5 ? 'left' : 'right'} and face straight down the space for a strong one-point perspective.`, 0.7, A.vp.x < 0.5 ? 'left' : 'right');
+  if (A.vp && A.vp.valid && ['interior', 'architecture', 'street'].includes(A.sceneType) && A.vp.strength > 1.5 && Math.abs(A.vp.x - 0.5) > 0.12 && A.vp.y > 0.25 && A.vp.y < 0.75)
+    add('vp', `The lines meet ${A.vp.x < 0.5 ? 'left' : 'right'} of centre — turn ${A.vp.x < 0.5 ? 'left' : 'right'} until they meet in the middle, then step sideways onto the space's centre line for a clean one-point perspective.`, 0.7, A.vp.x < 0.5 ? 'left' : 'right');
   // horizon splitting the frame
   if (A.horizon && A.horizon.conf > 0.5 && Math.abs(A.horizon.y - 0.5) < 0.06 && !A.indoor) {
     const skyBusy = dens(0, 0, 1, A.horizon.y) > dens(0, A.horizon.y, 1, 1 - A.horizon.y);
@@ -1006,4 +1049,17 @@ export function suggestMoves(A, sensors = {}, shots = []) {
   }
   m.sort((a, b) => b.pri - a.pri);
   return m.slice(0, 4);
+}
+
+const DOGW = ['terrier', 'retriever', 'spaniel', 'hound', 'shepherd', 'poodle', 'samoyed', 'husky', 'malamute', 'collie', 'corgi', 'pembroke', 'cardigan', 'pug', 'chihuahua', 'pomeranian', 'beagle', 'dachshund', 'dalmatian', 'bulldog', 'mastiff', 'setter', 'pointer', 'schnauzer', 'sheepdog', 'pinscher', 'boxer', 'great dane', 'labrador', 'shih-tzu', 'maltese', 'papillon', 'spitz', 'chow', 'keeshond', 'whippet', 'greyhound', 'vizsla', 'weimaraner', 'rottweiler', 'doberman', 'newfoundland', 'saint bernard', 'leonberg', 'pekinese', 'basenji', 'borzoi', 'kelpie', 'briard', 'komondor', 'bernese', 'appenzeller', 'entlebucher', 'eskimo dog', 'affenpinscher', 'griffon', 'lhasa', 'dingo', 'malinois', 'groenendael', 'kuvasz', 'schipperke', 'toy poodle', 'miniature', 'basset', 'bloodhound', 'redbone', 'coonhound', 'foxhound', 'otterhound', 'saluki', 'deerhound', 'wolfhound', 'bluetick', 'pug-dog'];
+const CATW = ['tabby', 'tiger cat', 'persian cat', 'siamese cat', 'egyptian cat'];
+function animalFamily(raw) {
+  const n = String(raw).toLowerCase();
+  if (CATW.some((w) => n.includes(w))) return 'cat';
+  if (DOGW.some((w) => n.includes(w))) return 'dog';
+  if (n.includes('squirrel')) return 'squirrel';
+  if (/butterfly|admiral|ringlet|monarch|lycaenid/.test(n)) return 'butterfly';
+  if (/rabbit|hare/.test(n)) return 'rabbit';
+  if (/hamster|guinea pig/.test(n)) return 'hamster';
+  return null;
 }

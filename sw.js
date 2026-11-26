@@ -1,7 +1,7 @@
 // Offline support. App code: network-first (so updates arrive), AI models: cache-first.
 // Also swallows the AI library's usage-logging calls so nothing leaves the phone.
-const V = 'vantage-v3';
-const CORE = ['./', 'index.html', 'manifest.json', 'css/app.css', 'js/app.js', 'js/ai.js', 'js/engine.js', 'js/tracker.js', 'js/poses.js', 'js/editor.js', 'js/store.js', 'js/bridge.js', 'js/pipeline.js', 'js/aiworker.js', 'js/trackworker.js',
+const V = 'vantage-v4';
+const CORE = ['./', 'index.html', 'manifest.json', 'css/app.css', 'js/app.js', 'js/ai.js', 'js/engine.js', 'js/tracker.js', 'js/poses.js', 'js/editor.js', 'js/store.js', 'js/bridge.js', 'js/pipeline.js', 'js/aiworker.js', 'js/trackworker.js', 'js/exif.js',
   'icons/icon-180.png', 'icons/icon-192.png', 'icons/icon-512.png'];
 const HEAVY = ['vendor/vision_bundle.mjs', 'vendor/vision_wasm_internal.js', 'vendor/vision_wasm_internal.wasm',
   'models/efficientdet_lite0.tflite', 'models/efficientnet_lite0.tflite', 'models/blaze_face_full_range.tflite', 'models/blaze_face_short_range.tflite', 'models/pose_landmarker_lite.task', 'models/selfie_segmenter.tflite'];

@@ -35,3 +35,12 @@ Your photos stay in the app (IndexedDB) until you share/save them to Photos. The
 - Tracker: needs 3 trusted frames + context match before "Ready", ignores sudden jumps, widens the lens automatically when a shot is too tight, and survives a worker crash.
 - Capture keeps the full frame; the guided composition is a reversible crop. Saving never overwrites the original, adds EXIF date, and opens the share sheet in the same tap (one tap → "Save Image").
 - Shot sheet floats above the shutter with its own ✕; shutter click sound on iPhone; seated poses check the legs; up to 6 people for pose matching.
+
+## Round 3
+- **Pro quality capture** (Pro tools → toggle): when a guided shot is Ready, the shutter opens the real iPhone camera (HDR, full resolution); Vantage finds the guided framing inside that photo and crops it automatically (tested: within 0.2% of the frame).
+- Faceless groups / people seen from behind form a group shot; headshots only with a real face; weak or back-of-head "faces" vetoed; "turn sideways / 16:9" when a group is wider than the frame.
+- Interiors no longer lead with postage-stamp details (details ≥ 25% of frame); unnamed regions inherit names of detected objects (whole pizza).
+- More viewpoint coaching: camera height for people (sensor-checked), lens vs walking closer, landscape foreground, simplify busy backgrounds, harsh backlight; before/after score after a move.
+- Front-camera poses fixed (eyes/ears mirrored): 112/112 poses self-match on both cameras; chin-up check; mannequin stands where the person is.
+- Level ignored when the phone is flat (overhead food); roll averaged correctly; coach mode scans every 8 s and old boxes no longer steal taps; analysed frame is frozen while you pick shots; distinct Ready chime, audio unlocked on first tap.
+- Done button after capture; EXIF uses capture time; Save shares a pre-built full-res JPEG instantly; offline loading never waits more than 2.5 s; persistent storage requested.

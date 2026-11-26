@@ -400,18 +400,24 @@ function buildPeople(ai) {
     const xs = vis.map((k) => k.x), ys = vis.map((k) => k.y);
     const box = { x: Math.min(...xs), y: Math.min(...ys), w: Math.max(...xs) - Math.min(...xs), h: Math.max(...ys) - Math.min(...ys) };
     box.y -= box.h * 0.08; box.h *= 1.1;
-    let m = people.find((p) => iou(p.box, box) > 0.3);
+    let m = people.find((p) => !p.pose && (iou(p.box, box) > 0.3 || insideFrac(box, p.box) > 0.7));
     if (!m) { m = { box, score: 0.6 }; people.push(m); }
     m.pose = kp;
   });
   for (const f of ai.faces || []) {
     const backed = people.some((p) => insideFrac(f.box, p.box) > 0.6);
     if (!backed && (f.score < 0.85 || f.box.h < 0.04)) continue; // e.g. "faces" on oranges
+    // weak "faces" are usually the back of a head or a pattern — unless the body pose sees a nose right there
+    const poseSaysFace = people.some((p) => p.pose && p.pose[0] && (p.pose[0].visibility ?? 0) > 0.8 && p.pose[0].x > f.box.x && p.pose[0].x < f.box.x + f.box.w && p.pose[0].y > f.box.y && p.pose[0].y < f.box.y + f.box.h);
+    if (f.score < 0.7 && !poseSaysFace) continue;
     let m = people.find((p) => insideFrac(f.box, p.box) > 0.7 && !p.face);
     if (!m) { const fb = f.box; m = { box: { x: fb.x - fb.w * 1.2, y: fb.y - fb.h * 0.3, w: fb.w * 3.4, h: Math.min(1 - fb.y, fb.h * 7) }, score: 0.5, inferred: true }; people.push(m); }
     m.face = f;
   }
   for (const p of people) {
+    // facing away? (body pose sees no nose/eyes) → a "face" there is the back of a head
+    if (p.face && p.pose && !(p.face.score > 0.92)) { const n = p.pose[0], e1 = p.pose[2], e2 = p.pose[5]; if ((n?.visibility ?? 1) < 0.5 && (e1?.visibility ?? 1) < 0.5 && (e2?.visibility ?? 1) < 0.5) { p.face = null; p.backTurned = true; } }
+    if (p.backTurned) { p.portraitable = false; p.eyes = { x: p.box.x + p.box.w / 2, y: p.box.y + p.box.h * 0.08 }; p.headTop = p.box.y; continue; }
     if (!p.face && p.pose) { // derive a face box from the body landmarks
       const n = p.pose[0], e1 = p.pose[7], e2 = p.pose[8], l = p.pose[2], r = p.pose[5];
       if (n && (n.visibility ?? 1) > 0.5 && e1 && e2) {
@@ -476,8 +482,10 @@ function buildSubjects(ctx, ai, persons) {
     const a = p.box.w * p.box.h;
     if ((p.score < 0.45 && a < 0.04 && !p.face) || a < 0.004) return;
     const v = (j) => p.pose && p.pose[j] && (p.pose[j].visibility ?? 1) > 0.5;
-    p.portraitable = !!(p.face || (v(0) && v(11) && v(12)));
-    if (!p.portraitable) return; // just hands/arms in the frame (food shots, cheers…) — not a portrait subject
+    p.portraitable = !p.backTurned && !!(p.face || (v(0) && v(11) && v(12)));
+    // hands/arms only (food shots, cheers…) are not subjects; whole bodies seen from behind still are
+    const body = p.score >= 0.5 && p.box.h > 0.15 && !p.inferred;
+    if (!p.portraitable && !body) return;
     subs.push({ id: 'p' + i, type: 'person', label: 'person', box: p.box, person: p, sem: 0.5 + p.score });
   });
   // objects, grouped by label when repeated
@@ -489,7 +497,7 @@ function buildSubjects(ctx, ai, persons) {
     if (list.length >= 3) {
       let u = list[0].box; for (const o of list) u = union(u, o.box);
       if (u.w * u.h < 0.7) subs.push({ id: 'g' + lab, type: 'group', label: niceLabel(lab) + 's', rawLabel: lab, box: u, sem: 0.55, count: list.length });
-      subs.push({ id: 'o' + lab, type: 'object', label: niceLabel(lab), rawLabel: lab, box: list[0].box, score: list[0].score, sem: list[0].score * 0.6 });
+      subs.push({ id: 'o' + lab, type: ANIMALS.includes(lab) ? 'animal' : 'object', label: niceLabel(lab), rawLabel: lab, box: list[0].box, score: list[0].score, sem: list[0].score * 0.6, named: list[0].score >= 0.5 });
     } else for (const o of list) {
       if (subs.some((s) => s.type === 'object' && iou(s.box, o.box) > 0.6)) continue;
       subs.push({ id: 'o' + subs.length, type: ANIMALS.includes(o.label) ? 'animal' : 'object', label: niceLabel(o.label), rawLabel: o.label, box: o.box, score: o.score, sem: o.score, named: o.score >= 0.5 });
@@ -564,7 +572,7 @@ function buildSubjects(ctx, ai, persons) {
   // a group of people is one subject for a photographer
   const allP = subs.filter((s) => s.type === 'person');
   const bigA = Math.max(0, ...allP.map((q) => q.box.w * q.box.h));
-  const ppl = allP.filter((q) => q.box.w * q.box.h >= bigA * 0.25); // people of comparable size form a group; tiny bystanders don't
+  const ppl = allP.filter((q) => q.box.w * q.box.h >= bigA * 0.2 && !q.person.inferred && q.person.score >= 0.45 && insideFrac(q.box, allP[0].box) < 0.8 || q === allP[0]); // comparable, real people form a group
   if (ppl.length >= 2) {
     let u = ppl[0].box; for (const q of ppl) u = union(u, q.box);
     if (u.w * u.h < 0.9) subs.push({ id: 'crowd', type: 'group', label: 'group', box: u, centroid: { x: u.x + u.w / 2, y: u.y + u.h * 0.4 }, weight: Math.max(...ppl.map((q) => q.weight)) * 1.15, texture: 1, density: 1, people: ppl.length, named: true });
@@ -750,19 +758,20 @@ export function compose(A, opts = {}) {
   for (const s of subs.filter((s) => s.texture > 1.3 && s.box.w * s.box.h > 0.05 && s.weight > 0.6 && ['object', 'salient', 'animal'].includes(s.type)).slice(0, 1)) {
     const d = findDetail(A, s, ar); if (!d) continue;
     const anchor = { x: d.box.x + d.box.w / 2, y: d.box.y + d.box.h / 2 };
-    const r = searchShot(A, { box: d.box, subject: s, ideal: 0.55, sizeSigma: 0.45, weights: { inc: 2, size: 2, place: 1, border: 0.6, expo: 0.6, simple: 0.3 } }, anchor, ['center', 'upper third', 'golden point (upper-left)', 'golden point (upper-right)'], [d.box.w / 0.8, d.box.w / 0.7, d.box.w / 0.62].map((v) => Math.min(maxW, v)));
+    const minDet = A.sceneType === 'still' || A.sceneType === 'food' ? 0 : 0.25; // a detail must still be a real photo, not a postage stamp
+    const r = searchShot(A, { box: d.box, subject: s, ideal: 0.55, sizeSigma: 0.45, weights: { inc: 2, size: 2, place: 1, border: 0.6, expo: 0.6, simple: 0.3 } }, anchor, ['center', 'upper third', 'golden point (upper-left)', 'golden point (upper-right)'], [d.box.w / 0.8, d.box.w / 0.7, d.box.w / 0.62].map((v) => Math.min(maxW, Math.max(minDet, v))));
     if (r) shots.push({ ...r, kind: 'detail', subject: s, label: s.label });
   }
   // 3. People shots
-  for (const p of A.persons.filter((p) => subs.some((q) => q.person === p && q.weight > 0.35)).slice(0, 2)) {
+  for (const p of A.persons.filter((p) => p.portraitable && subs.some((q) => q.person === p && q.weight > 0.35)).slice(0, 2)) {
     const s = subs.find((q) => q.person === p);
     const facing = p.facing || 0;
     const eye = p.eyes, headTop = p.headTop;
     const side = Math.abs(facing) > 0.15 ? (facing > 0 ? ['upper-left third', 'golden point (upper-left)'] : ['upper-right third', 'golden point (upper-right)']) : ['upper third', 'upper-left third', 'upper-right third'];
     const faceH = p.face ? p.face.box.h : p.box.h / 7;
     const pk = (i) => (p.pose && p.pose[i] && (p.pose[i].visibility ?? 1) > 0.5 ? p.pose[i] : null);
-    // headshot
-    if (p.face) {
+    // headshot — only with a real detected face (never the back of a head)
+    if (p.face && !p.face.derived) {
       const ch = Math.max(faceH * 3.4, (eye.y - headTop) * 4), cw = ch * ar / A.aspect;
       const fb = p.face.box, box = { x: fb.x - fb.w * 0.3, y: headTop, w: fb.w * 1.6, h: fb.y + fb.h * 1.5 - headTop };
       const r = searchShot(A, { box, subject: s, ideal: 0.22, sizeSigma: 0.7, facing, headTop, headIdeal: 0.06, weights: { inc: 3, place: 2, head: 2, lead: 1.4, border: 0.8, cuts: 1.2, simple: 0.8, size: 0.8 }, requireInc: true }, eye, side, [cw * 0.9, cw, cw * 1.15].map((v) => Math.min(maxW, v)));
@@ -842,7 +851,7 @@ export function compose(A, opts = {}) {
   }
   // scene priors
   const prior = { hero: 1, detail: 0.85, color: 1, headshot: 1.05, half: 1.02, full: 1, environment: 0.95, symmetry: 1.02, lines: 1, wide: 0.9, minimal: 0.9 };
-  if (A.sceneType === 'interior' || A.sceneType === 'architecture') { prior.symmetry = 1.12; prior.lines = 1.1; prior.wide = 1.02; prior.detail = 1.0; }
+  if (A.sceneType === 'interior' || A.sceneType === 'architecture') { prior.symmetry = 1.12; prior.lines = 1.1; prior.wide = 1.05; prior.detail = 0.7; }
   if (A.sceneType === 'landscape') { prior.wide = 1.12; prior.minimal = 1.05; }
   if (A.sceneType === 'portrait') { prior.headshot = 1.15; prior.half = 1.12; prior.lines = 0.7; prior.symmetry = 0.8; prior.detail = 0.75; }
   if (A.sceneType === 'architecture') { prior.hero = 0.9; prior.wide = 1.12; }
@@ -878,7 +887,7 @@ const cap = (s) => s.charAt(0).toUpperCase() + s.slice(1);
 function shotTitle(s, A) {
   const named = s.subject ? s.subject.named || s.subject.type === 'person' || s.subject.interaction : false;
   const L = named ? cap(s.label || 'subject') : describe(s.subject, A);
-  if (s.kind === 'detail' && !named) return A && ['interior', 'architecture'].includes(A.sceneType) ? 'Ornate detail' : 'Close-up detail';
+  if (s.kind === 'detail' && !named) return A && ['interior', 'architecture'].includes(A.sceneType) && s.subject && s.subject.texture > 2.2 ? 'Ornate detail' : 'Close-up detail';
   return { crowd: s.subject?.people === 2 ? 'The pair' : `Group of ${s.subject?.people || ''}`.trim(), action: L, hero: L, detail: `${L} · detail`, color: `${L} · color pop`, headshot: 'Portrait · head & shoulders', half: 'Portrait · half body', full: 'Portrait · full body', environment: 'Environmental portrait', symmetry: 'Perfect symmetry', lines: 'Leading lines', wide: 'The whole scene', minimal: `${L} · negative space` }[s.kind] || L;
 }
 // honest, descriptive name for things the AI can't name with confidence
@@ -887,7 +896,7 @@ function describe(sub, A) {
   const c = sub.centroid || { x: 0.5, y: 0.5 };
   const where = (c.y < 0.33 ? 'top' : c.y > 0.67 ? 'bottom' : '') + (c.x < 0.33 ? (c.y < 0.33 || c.y > 0.67 ? ' left' : 'left') : c.x > 0.67 ? (c.y < 0.33 || c.y > 0.67 ? ' right' : 'right') : '');
   const ornate = A && ['interior', 'architecture'].includes(A.sceneType);
-  const kind = sub.label === 'light' ? 'Glowing light' : sub.colorPop ? 'Color accent' : sub.type === 'group' ? cap(sub.label) : sub.texture > 1.8 ? (ornate ? 'Ornate piece' : 'Textured detail') : sub.texture < 0.6 ? 'Clean shape' : 'Focal point';
+  const kind = sub.label === 'light' ? 'Glowing light' : sub.colorPop ? 'Color accent' : sub.type === 'group' ? cap(sub.label) : sub.texture > 2.2 && ornate ? 'Ornate piece' : sub.texture > 1.8 ? 'Textured detail' : sub.texture < 0.6 ? 'Clean shape' : 'Focal point';
   return where.trim() ? `${kind} · ${where.trim()}` : kind;
 }
 function shotTip(s, A) {
@@ -976,6 +985,12 @@ export function labelSubjects(A, classify) {
     }
   }
   for (const s of A.subjects) if (s.interaction) s.label = `${s.members[0].label} with ${s.members[1].label}`;
+  // an unnamed region that is really a named thing (whole pizza made of detected slices…) takes its name
+  for (const s of A.subjects) {
+    if (s.named || s.type === 'person') continue;
+    const o = A.subjects.filter((q) => q !== s && (q.named || ((q.type === 'object' || q.type === 'group' || q.type === 'animal') && (q.score ?? 0.6) >= 0.45)) && q.type !== 'person' && (iou(q.box, s.box) > 0.4 || insideFrac(q.box, s.box) > 0.8)).sort((a, b) => b.box.w * b.box.h - a.box.w * a.box.h)[0];
+    if (o) { s.label = o.type === 'group' && o.rawLabel ? niceLabel(o.rawLabel) : o.label; s.named = true; }
+  }
 }
 
 function boxSymmetry(A, b) {
@@ -1047,6 +1062,29 @@ export function suggestMoves(A, sensors = {}, shots = []) {
     const busy = dl > dr ? 'left' : 'right';
     if (!(busy === 'left' && top.box.x < 0.2) && !(busy === 'right' && top.box.x + top.box.w > 0.8)) add('clutter', `The ${busy} side is cluttered — turn slightly ${busy === 'left' ? 'right' : 'left'} to drop it.`, 0.55, busy === 'left' ? 'right' : 'left');
   }
+  const crowd = A.subjects.find((q) => q.id === 'crowd');
+  if (crowd && crowd.box.w > Math.min(1, A.ar / A.aspect) * 0.97) add('wide', `The group is wider than your${A.ar < 1 ? ' portrait' : ''} frame — turn the phone sideways (or pick 16:9), or step back, so nobody is cut.`, 0.8, 'back');
+  // camera height for people
+  const P0 = A.persons.find((p) => p.portraitable && p.box.h > 0.3);
+  if (P0 && sensors.pitch != null) {
+    if (sensors.pitch < -15) add('height', `You're shooting down on them (${Math.abs(sensors.pitch).toFixed(0)}°) — lower the phone to their chest or eye height; it's more flattering.`, 0.8, 'down', 'level');
+    else if (sensors.pitch > 15) add('height', `You're shooting up from below (${sensors.pitch.toFixed(0)}°) — raise the phone to eye level unless you want a heroic look.`, 0.6, 'up', 'level');
+  }
+  // lens instead of feet: a small, distant person or subject
+  const smallP = A.persons.find((p) => p.portraitable && p.box.h < 0.22 && p.box.h > 0.06);
+  if (smallP && !m.some((x) => x.id === 'closer')) add('lens', 'They are small in the frame — walk closer, or switch to 2×/3× (a longer lens also flatters faces and blurs the background).', 0.7, 'forward');
+  // landscapes want a foreground
+  if (A.sceneType === 'landscape' && A.horizon && A.horizon.conf > 0.4) {
+    const fg = dens(0, 0.67, 1, 0.33), sal = rsum(A.ctx.IS, w, h, 0, 0.67 * h, w, h) / Math.max(1, 0.33 * w * h);
+    if (fg < A.ctx.edgeMean * 0.7 && sal < A.ctx.Sst.mean * 0.9) add('foreground', 'The bottom of the frame is empty — find a foreground (rocks, flowers, a path) and get low so it leads into the scene.', 0.65, 'down');
+  }
+  // busy background behind a still-life / product subject → simplify
+  if (top && (top.type === 'object' || top.type === 'salient') && top.box.w * top.box.h < 0.25) {
+    const b = top.box, ring = dens(Math.max(0, b.x - b.w * 0.5), Math.max(0, b.y - b.h * 0.5), Math.min(1, b.w * 2), Math.min(1, b.h * 2));
+    if (ring > A.ctx.edgeMean * 2.2 && A.sceneType !== 'interior' && A.sceneType !== 'architecture') add('simplify', `The background around the ${name} is busy — get closer or use 2×, and pick an angle with a plain wall or sky behind it.`, 0.6, 'forward');
+  }
+  // harsh backlight on the whole scene
+  if (A.exposure.clipHi > 0.12 && top && meanIn(A.ctx.F.L, w, h, top.box) < A.exposure.mean - 12) add('sun', 'Strong light behind your subject — move so the light comes from the side or behind you.', 0.7, 'around');
   m.sort((a, b) => b.pri - a.pri);
   return m.slice(0, 4);
 }

@@ -79,7 +79,7 @@ const BASE = [
   S('Chin rest', 'Portrait', 'Both hands under the chin, lean in.', { lA: [10, -170], rA: [10, -170] }),
   S('Collar touch', 'Portrait', 'Fingers on the collar — natural hand placement.', { rA: [25, -145], lA: [8, 5] }),
   S('Hat / glasses', 'Portrait', 'Adjust the hat or glasses mid-moment.', { rA: [130, -176], lA: [8, 5], head: -5 }),
-  S('Look up', 'Portrait', 'Chin up, eyes to the sky — dreamy.', { head: -8, lA: [8, 5], rA: [8, 5] }),
+  S('Look up', 'Portrait', 'Chin up, eyes to the sky — dreamy.', { lA: [8, 5], rA: [8, 5], lookUp: true }),
   S('Shoulder turn', 'Portrait', 'Turn the shoulders 45°, face to the camera.', { turn: 0.6, head: -6, lA: [10, 4], rA: [16, -20] }),
 ];
 const COUPLES = [
@@ -155,6 +155,7 @@ const SEGS = [
   { k: 'lL0', a: 23, b: 25, side: 'L', part: 'leg' }, { k: 'lL1', a: 25, b: 27, side: 'L', part: 'shin' },
   { k: 'rL0', a: 24, b: 26, side: 'R', part: 'leg' }, { k: 'rL1', a: 26, b: 28, side: 'R', part: 'shin' },
 ];
+const MIRROR = [0, 4, 5, 6, 1, 2, 3, 8, 7, 10, 9, ...Array.from({ length: 22 }, (_, k) => { const i = k + 11; return i % 2 ? i + 1 : i - 1; })];
 const NEUTRAL = { lA0: 8, lA1: 5, rA0: 8, rA1: 5, lL0: 4, lL1: 0, rL0: 4, rL1: 0 };
 const tgtOf = (q) => ({ lA0: q.lA[0], lA1: q.lA[1], rA0: q.rA[0], rA1: q.rA[1], lL0: q.lL[0], lL1: q.lL[1], rL0: q.rL[0], rL1: q.rL[1] });
 const vis = (p) => p && (p.visibility ?? 1) > 0.45;
@@ -163,7 +164,7 @@ const wrap = (d) => ((d + 540) % 360) - 180;
 function matchFigure(q, lm, aspect, mirrored) {
   const T = tgtOf(q);
   const P = (i) => { // landmark in screen space, with sides swapped when the preview is mirrored
-    const j = mirrored && i >= 11 ? (i % 2 ? i + 1 : i - 1) : i;
+    const j = mirrored ? MIRROR[i] : i;
     const p = lm[j]; if (!p) return null;
     return { x: (mirrored ? 1 - p.x : p.x) * aspect, y: p.y, visibility: p.visibility };
   };
@@ -203,6 +204,11 @@ function matchFigure(q, lm, aspect, mirrored) {
     tot += hsc * hw; wsum += hw;
     if (Math.abs(hd) > 8) { failed = true; if (!worst || worst.wt < 3) worst = { part: 'head', diff: hd, wt: 3 }; }
   }
+  // chin up: the nose rises toward/above the ear line
+  if (q.lookUp) {
+    const n = P(0);
+    if (vis(n) && vis(e7) && vis(e8)) { const ed = Math.hypot(e7.x - e8.x, e7.y - e8.y) || 0.05, up = ((e7.y + e8.y) / 2 - n.y) / ed; const lsc = Math.max(0, Math.min(1, (up + 0.05) / 0.25)); tot += lsc * 2; wsum += 2; if (up < 0.05) { failed = true; worst = { part: 'chin', diff: 1, wt: 9 }; } }
+  }
   // seated poses: thighs point at the camera, so they look short — a standing person fails this
   if (q.thK < 0.6 && vis(lh) && vis(rh)) {
     const K1 = P(25), K2 = P(26);
@@ -228,6 +234,7 @@ function matchFigure(q, lm, aspect, mirrored) {
       lean: `Lean ${worst.diff > 0 ? 'left' : 'right'} a little`,
       turn: 'Turn the shoulders away from the camera',
       sit: 'Sit down for this pose',
+      chin: 'Lift the chin and look up',
       head: `Tilt the head ${worst.diff < 0 ? 'to the right' : 'to the left'} a little`,
     }[worst.part] || hint;
   }

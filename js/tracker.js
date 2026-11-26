@@ -59,6 +59,12 @@ export class Tracker {
     this.conf = 1; this.margin = 1; this.bad = 0; this.streak = 1;
     return { texture: this.texture };
   }
+  // find the reference shot inside a different photo (e.g. the native iPhone photo) around a predicted region
+  locate(img, pred) {
+    this.region = { ...pred }; this.bad = 10; this.streak = 0;
+    let r = null; for (let i = 0; i < 3; i++) { r = this.update(img, 1); if (r.trusted) break; this.bad = Math.max(this.bad, 4); }
+    return r;
+  }
   // zf: the camera zoomed by this factor (about the frame centre) since the last frame
   update(img, scaleHint = 1, zf = 1) {
     const G = toGray(img);
@@ -66,15 +72,16 @@ export class Tracker {
     if (zf !== 1) { prev.x = (prev.x - 0.5) * zf + 0.5; prev.y = (prev.y - 0.5) * zf + 0.5; prev.w *= zf; prev.h *= zf; this.bad = Math.max(this.bad, 1); }
     if (scaleHint !== 1) { const cx = prev.x + prev.w / 2, cy = prev.y + prev.h / 2; prev.w *= scaleHint; prev.h *= scaleHint; prev.x = cx - prev.w / 2; prev.y = cy - prev.h / 2; }
     const searching = this.bad > 3;
-    const scales = searching ? [0.8, 1, 1.25] : [0.94, 1, 1.06];
+    const scales = searching ? [0.7, 0.85, 1, 1.18, 1.4] : [0.94, 1, 1.06];
     const win = searching ? 0.45 : 0.22;
     let best = null;
     for (const k of scales) {
       const rw = prev.w * k, rh = prev.h * k;
       if (rw > 1.05 || rw < 0.03) continue;
       const cx = prev.x + prev.w / 2, cy = prev.y + prev.h / 2;
-      const wx = Math.max(0, cx - rw / 2 - win), wy = Math.max(0, cy - rh / 2 - win);
-      const wx2 = Math.min(1, cx + rw / 2 + win), wy2 = Math.min(1, cy + rh / 2 + win);
+      const pad = 0.35; // allow the shot to sit partly outside the frame (edge shots, wider-than-view shots)
+      const wx = Math.max(-rw * pad, cx - rw / 2 - win), wy = Math.max(-rh * pad, cy - rh / 2 - win);
+      const wx2 = Math.min(1 + rw * pad, cx + rw / 2 + win), wy2 = Math.min(1 + rh * pad, cy + rh / 2 + win);
       const ww = wx2 - wx, wh = wy2 - wy;
       const nw = Math.round((PW * ww) / rw), nh = Math.round((this.ph * wh) / rh);
       if (nw <= PW || nh <= this.ph) continue;

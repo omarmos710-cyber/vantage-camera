@@ -31,6 +31,7 @@
     <button id="btnStart" class="primary big">Open camera</button>
     <label class="ghost big" for="fileIn">Analyze a photo</label>
     <input type="file" id="fileIn" accept="image/*" hidden>
+    <input type="file" id="nativeIn" accept="image/*" capture="environment" hidden>
     <button id="btnGalleryStart" class="link">Your shots</button>
     <p class="fine" id="startNote"></p>
   </section>
@@ -102,6 +103,7 @@
         <label><input type="checkbox" data-t="peak"> Focus peaking</label>
         <label><input type="checkbox" data-t="coach" checked> Live coaching tips</label>
         <label><input type="checkbox" data-t="autoshoot"> Auto-capture when framed</label>
+        <label><input type="checkbox" data-t="nativeCapture"> Pro quality: finish each guided shot with the iPhone camera (HDR, full resolution) — the framing is applied automatically</label>
         <label><input type="checkbox" data-t="fullres"> Keep full frame (no auto-crop)</label>
         <label><input type="checkbox" data-t="sound" checked> Shutter click sound</label>
         <label><input type="checkbox" data-t="shareOnSave" checked> Open “Save to Photos” when I tap Save</label>
@@ -113,7 +115,7 @@
   <!-- EDITOR -->
   <section id="edit" class="screen" hidden>
     <header class="topbar">
-      <button id="edClose" class="pill">Delete</button>
+      <div class="tb-left"><button id="edClose" class="pill">Delete</button><button id="edKeep" class="pill">Done</button></div>
       <div class="tb-right">
         <button id="edUndo" class="icon sm" aria-label="Undo"><svg viewBox="0 0 24 24"><path d="M9 7 4 12l5 5M4 12h11a5 5 0 0 1 0 10h-2"/></svg></button>
         <button id="edRedo" class="icon sm" aria-label="Redo"><svg viewBox="0 0 24 24"><path d="m15 7 5 5-5 5M20 12H9a5 5 0 0 0 0 10h2"/></svg></button>

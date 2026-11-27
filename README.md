@@ -53,3 +53,12 @@ Your photos stay in the app (IndexedDB) until you share/save them to Photos. The
 - Leading lines only for confident man-made scenes (no more on fur, renders, cartoons); animal vocabulary (baboon → animal); action shots never reduced to head-and-shoulders; plant+pot as one subject; hero shots keep a little air around the subject; name inheritance fixed (no "Wine glass" pancakes).
 - Front camera: left/right words and arrows flipped to match the mirrored preview; no "use 0.5×" when already at 0.5×.
 - Grain identical in preview and export; WebGL context loss recovers; updates install atomically (no mixed versions) and apply when idle.
+
+## Round 5
+- Tracker: big shots stay locked when panning (context check skipped when it would fall off-frame); lost shots are re-found with a widening search; stale directions expire (simulated user: corridor, living room and mis-aimed lake shots all reach Ready, ≈1 % framing error).
+- Pro quality native capture now for every shot (Photo and Poses modes too), with the exact chosen aspect ratio and a lens-independent focal reference.
+- Pinch zoom drives the real lens zoom on multi-lens iPhones (digital only beyond its range).
+- No more fake-exposure advice: blown highlights → re-angle suggestions.
+- Moving people keep the whole action (no half-body that cuts the kick); people ranked by face, size and centrality; moves that need the tilt sensor only fire with sensor data.
+- Poses: match the main people (not bystanders); hints in the model's own terms ("raise your left arm").
+- Updates install fresh files (HTTP cache bypassed); EXIF placed after JFIF; big canvases released when leaving the editor; camera revived after the iPhone camera closes.

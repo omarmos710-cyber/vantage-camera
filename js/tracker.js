@@ -39,6 +39,8 @@ export class Tracker {
   }
   _ctxScore(G, r) {
     if (!this.ctx) return 1;
+    const cx = r.x + r.w / 2, cy = r.y + r.h / 2, x0 = Math.max(0, cx - r.w), x1 = Math.min(1, cx + r.w), y0 = Math.max(0, cy - r.h), y1 = Math.min(1, cy + r.h);
+    if (((x1 - x0) * (y1 - y0)) / (4 * r.w * r.h) < 0.7) return 1; // big shots: the context would be mostly off-frame — skip
     const c = this._context(G, r);
     if (c.ch !== this.ctx.ch) return 1;
     let s = 0; for (let i = 0; i < c.p.length; i++) s += c.p[i] * this.ctx.p[i];
@@ -77,7 +79,7 @@ export class Tracker {
     if (scaleHint !== 1) { const cx = prev.x + prev.w / 2, cy = prev.y + prev.h / 2; prev.w *= scaleHint; prev.h *= scaleHint; prev.x = cx - prev.w / 2; prev.y = cy - prev.h / 2; }
     const searching = this.bad > 3;
     const scales = opt.scales || (searching ? [0.7, 0.85, 1, 1.18, 1.4] : [0.94, 1, 1.06]);
-    const win = opt.win ?? (searching ? 0.45 : 0.22);
+    const win = opt.win ?? (this.bad > 10 ? 1.2 : searching ? 0.45 : 0.22); // keep widening until it's found again
     let best = null;
     for (const k of scales) {
       const rw = prev.w * k, rh = prev.h * k;

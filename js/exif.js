@@ -29,8 +29,10 @@ export function addExif(jpeg, w, h, date = new Date()) {
   const app1 = new Uint8Array(2 + app1Len);
   app1.set([0xff, 0xe1, app1Len >> 8, app1Len & 255, 0x45, 0x78, 0x69, 0x66, 0, 0]); app1.set(b, 10);
   // insert right after SOI (skip an existing APP0/JFIF is fine to keep)
+  let at = 2; // after SOI, and after an APP0/JFIF segment if there is one
+  if (jpeg[2] === 0xff && jpeg[3] === 0xe0) at = 4 + ((jpeg[4] << 8) | jpeg[5]);
   const out = new Uint8Array(jpeg.length + app1.length);
-  out.set(jpeg.subarray(0, 2)); out.set(app1, 2); out.set(jpeg.subarray(2), 2 + app1.length);
+  out.set(jpeg.subarray(0, at)); out.set(app1, at); out.set(jpeg.subarray(at), at + app1.length);
   return out;
 }
 export function dataURLBytes(url) { const s = atob(url.slice(url.indexOf(',') + 1)), a = new Uint8Array(s.length); for (let i = 0; i < s.length; i++) a[i] = s.charCodeAt(i); return a; }

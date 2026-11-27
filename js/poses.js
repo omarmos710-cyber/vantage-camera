@@ -224,13 +224,13 @@ function matchFigure(q, lm, aspect, mirrored) {
   const ok = score >= 0.86 && !failed;
   let hint = 'Hold it — that\'s the pose!';
   if (!ok && worst) {
-    const where = worst.side === 'L' ? 'right' : 'left'; // person's left shows on screen right
+    const side = worst.side === 'L' ? 'left' : 'right'; // their own left/right — how photographers direct a model
     const up = worst.diff > 0;
     hint = {
-      arm: `${up ? 'Raise' : 'Lower'} the arm on the ${where}`,
-      forearm: `${up ? 'Bend' : 'Straighten'} the elbow on the ${where}`,
-      leg: `${up ? 'Move out' : 'Bring in'} the leg on the ${where}`,
-      shin: `${up ? 'Bend' : 'Straighten'} the knee on the ${where}`,
+      arm: `${up ? 'Raise' : 'Lower'} your ${side} arm`,
+      forearm: `${up ? 'Bend' : 'Straighten'} your ${side} elbow`,
+      leg: `${up ? 'Move out' : 'Bring in'} your ${side} leg`,
+      shin: `${up ? 'Bend' : 'Straighten'} your ${side} knee`,
       lean: `Lean ${worst.diff > 0 ? 'left' : 'right'} a little`,
       turn: 'Turn the shoulders away from the camera',
       sit: 'Sit down for this pose',
@@ -247,7 +247,8 @@ export function matchPose(pose, lms, aspect, mirrored) {
   if (!people.length) return null;
   const figs = pose.figs.map((f) => ({ q: figure(f.p).q, dx: f.dx || 0 })).sort((a, b) => a.dx - b.dx);
   const sx = (l) => { const x = ((l[23].x + l[24].x) / 2); return mirrored ? 1 - x : x; };
-  const ppl = people.slice().sort((a, b) => sx(a) - sx(b));
+  const hgt = (l) => Math.max(...[0, 27, 28].map((i) => l[i].y)) - Math.min(...[0, 11, 12].map((i) => l[i].y));
+  const ppl = people.slice().sort((a, b) => hgt(b) - hgt(a)).slice(0, pose.figs.length).sort((a, b) => sx(a) - sx(b)); // the main people, not bystanders
   if (ppl.length < figs.length) {
     const r = matchFigure(figs[Math.min(figs.length - 1, Math.floor(figs.length / 2))].q, ppl[0], aspect, mirrored);
     return { score: r.score * (ppl.length / figs.length), ok: false, hint: `This pose needs ${figs.length} people in the frame` };

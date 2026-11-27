@@ -490,7 +490,8 @@ function buildSubjects(ctx, ai, persons) {
     // hands/arms only (food shots, cheers…) are not subjects; whole bodies seen from behind still are
     const body = p.score >= 0.5 && p.box.h > 0.15 && !p.inferred;
     if (!p.portraitable && !body) return;
-    subs.push({ id: 'p' + i, type: 'person', label: 'person', box: p.box, person: p, sem: 0.5 + p.score });
+    const cen = 1 - Math.min(1, Math.abs(p.box.x + p.box.w / 2 - 0.5) * 1.6), fz = p.face && !p.face.derived ? Math.min(0.5, p.face.box.h * 3) : 0;
+    subs.push({ id: 'p' + i, type: 'person', label: 'person', box: p.box, person: p, sem: 0.4 + p.score * 0.6 + fz + cen * 0.3 });
   });
   // objects, grouped by label when repeated
   const objs = (ai.objects || []).filter((o) => o.label !== 'person' && o.box.w * o.box.h < 0.8 && o.box.w * o.box.h > 0.0015);
@@ -793,7 +794,7 @@ export function compose(A, opts = {}) {
     }
     // half body (to just below the hips)
     const hip = pk(23) && pk(24) ? (pk(23).y + pk(24).y) / 2 : eye.y + faceH * 3.6;
-    if (hip < 1.05) {
+    if (hip < 1.05 && !dyn) {
       const ch = Math.max(0.2, (Math.min(1, hip + faceH * 0.6) - eye.y) * 1.5, (eye.y - headTop + 0.03) * 3.3), cw = ch * ar / A.aspect;
       const box = { x: p.box.x, y: headTop, w: p.box.w, h: Math.min(1, hip) - headTop };
       const r = searchShot(A, { box, subject: s, ideal: 0.3, sizeSigma: 0.8, facing, headTop, headIdeal: 0.08, weights: { inc: 1.5, place: 2, head: 2, lead: 1.2, border: 1, cuts: 2, simple: 1 } }, eye, side, [cw * 0.92, cw, cw * 1.1].map((v) => Math.min(maxW, v)));
@@ -944,7 +945,7 @@ export function sceneAdvice(A, sensors = {}) {
   const pitch = sensors.pitch, roll = sensors.roll;
   if (A.tilt && Math.abs(A.tilt.deg) > 1 && A.tilt.conf > 0.35 && (roll == null)) t.push({ k: 'level', text: `Tilted ${Math.abs(A.tilt.deg).toFixed(1)}° — level the ${A.tilt.from === 'horizon' ? 'horizon' : 'verticals'}.` });
   if ((A.sceneType === 'interior' || A.sceneType === 'architecture') && pitch != null && Math.abs(pitch) > 6) t.push({ k: 'keystone', text: `Phone is tipped ${pitch > 0 ? 'up' : 'down'} ${Math.abs(pitch).toFixed(0)}° — hold it vertical (step back instead) so walls stay straight.` });
-  if (e.clipHi > 0.06) t.push({ k: 'expo', text: 'Highlights are blown — lower exposure (−) or hide the bright window.' });
+  if (e.clipHi > 0.06) t.push({ k: 'expo', text: 'Highlights are blown — turn so the bright window/sky leaves the frame, or put it behind your subject.' });
   else if (e.mean < 28) t.push({ k: 'expo', text: 'Low light — brace the phone or use the 3s timer to avoid blur.' });
   if (e.clipLo > 0.12 && e.clipHi > 0.02) t.push({ k: 'dr', text: 'High contrast scene — expose for the subject, recover shadows in Edit.' });
   if (e.contrast < 12 && e.mean > 30) t.push({ k: 'flat', text: 'Flat, soft light — great for portraits; add contrast in Edit for punch.' });
@@ -1049,11 +1050,11 @@ export function suggestMoves(A, sensors = {}, shots = []) {
   }
   for (const p of A.persons.slice(0, 1)) if (p.face && !p.face.derived && p.face.box.h > 0.38) add('tooclose', 'You are very close — step back a little for a classic head-and-shoulders portrait (and less nose distortion).', 0.75, 'back');
   // low subjects: get down to their level
-  if (top && top.type === 'animal' && top.box.y + top.box.h / 2 > 0.5 && (sensors.pitch == null || sensors.pitch < -12)) add('low', `Get down to the ${name}'s eye level — crouch until the camera is at its height.`, 0.85, 'down');
+  if (top && top.type === 'animal' && top.box.y + top.box.h / 2 > 0.5 && sensors.pitch != null && sensors.pitch < -12) add('low', `Get down to the ${name}'s eye level — crouch until the camera is at its height.`, 0.85, 'down');
   // food: angle advice using the phone's tilt
   if (A.sceneType === 'food') {
     const flat = A.subjects.some((s) => /plate|pizza|bowl|cake|dining table|table/.test(s.rawLabel || s.label || ''));
-    if (flat && (sensors.pitch == null || sensors.pitch > -60)) add('overhead', 'Flat dish — shoot straight down from above (hold the phone level over it).', 0.85, 'up', 'overhead');
+    if (flat && sensors.pitch != null && sensors.pitch > -60) add('overhead', 'Flat dish — shoot straight down from above (hold the phone level over it).', 0.85, 'up', 'overhead');
     else add('angle45', 'For drinks, burgers and tall food, shoot at a 45° angle or table level.', 0.5, 'down');
   }
   // converging verticals

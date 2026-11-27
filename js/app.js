@@ -381,7 +381,7 @@ async function startGuide(i) {
   await track.init(cloneImg(st.scan.trackImg), s.crop, start); // reference = the exact frame the shot was chosen from
   st.zf = 1;
   st.tr = { region: { ...start }, conf: 1, trusted: true, lost: false };
-  st.lastGood = { ...start }; // so an out-of-view shot still gets a direction from the very first frame
+  st.lastGood = { ...start }; st.lastGoodAt = performance.now(); // so an out-of-view shot still gets a direction from the very first frame
   $('#btnScan').hidden = true; $('#btnCancel').hidden = false;
   tip(s.tip);
   if (set.nativeCapture) {
@@ -421,9 +421,10 @@ function guideStatus(res) {
   if (st.mirror) ndx = -ndx;
   const rr = rollRel();
   let status, ready = false;
-  if (res.trusted) st.lastGood = { ...r };
+  if (res.trusted) { st.lastGood = { ...r }; st.lastGoodAt = performance.now(); }
   const lg = st.lastGood, edgeDir = lg ? (() => { const cx = lg.x + lg.w / 2, cy = lg.y + lg.h / 2; let dx = cx - (vr.x + vr.w / 2); if (st.mirror) dx = -dx; const dy = cy - (vr.y + vr.h / 2); const hh = Math.abs(dx) > vr.w * 0.3 ? (dx > 0 ? 'right' : 'left') : '', vv = Math.abs(dy) > vr.h * 0.3 ? (dy > 0 ? 'down' : 'up') : ''; return [vv, hh].filter(Boolean).join(' & '); })() : '';
-  if ((res.lost || !res.trusted) && edgeDir) status = `Aim ${edgeDir}`;
+  const fresh = st.lastGoodAt && performance.now() - st.lastGoodAt < 1500; // never repeat a stale direction
+  if ((res.lost || !res.trusted) && edgeDir && fresh) status = `Aim ${edgeDir}`;
   else if (res.lost) { status = 'Lost it — point back, or tap ✦ to re-scan'; $('#btnScan').hidden = false; }
   else if (!res.trusted || !res.steady) status = 'Finding the shot…';
   else if (r.w > b.w * 1.03) {
@@ -520,7 +521,7 @@ function coachTip(m) {
   const scene = st.scan && performance.now() - st.scan.t < 20000 ? st.scan.sceneType : null;
   if (rr != null && set.level && Math.abs(rr) > 3) return tip(`Tilted ${Math.abs(rr).toFixed(0)}° — level the phone`, true);
   if (st.pitch != null && (scene === 'interior' || scene === 'architecture') && Math.abs(st.pitch) > 7) return tip(`Phone tipped ${st.pitch > 0 ? 'up' : 'down'} ${Math.abs(st.pitch).toFixed(0)}° — hold it vertical so walls stay straight`, true);
-  if (m.clipHi > 0.08) return tip('Highlights are blowing out — swipe down to lower exposure', true);
+  if (m.clipHi > 0.08) return tip('Highlights are blowing out — turn so the brightest area leaves the frame, or put it behind your subject', true);
   if (m.mean < 32) return tip('Low light — hold steady or use the timer', true);
   if (st.cam === 'coach' && st.scan && st.scan.moves && st.scan.moves[0] && st.scan.moves[0].pri >= 0.7) return tip(st.scan.moves[0].text, true);
   if (st.cam === 'coach' && st.scan && st.scan.shots[0]) return tip(`Best here: ${st.scan.shots[0].title} — tap the box to be guided`);
@@ -664,7 +665,15 @@ const ptrs = new Map(); let g0 = null;
 vf.addEventListener('pointerdown', (e) => { vf.setPointerCapture(e.pointerId); ptrs.set(e.pointerId, { x: e.clientX, y: e.clientY, sx: e.clientX, sy: e.clientY }); g0 = { dz: st.dz, ev: st.ev, d: ptrDist(), moved: false }; });
 vf.addEventListener('pointermove', (e) => {
   const p = ptrs.get(e.pointerId); if (!p) return; p.x = e.clientX; p.y = e.clientY;
-  if (ptrs.size === 2 && st.mode !== 'guide') { const d = ptrDist(); if (g0.d) { st.dz = clamp(g0.dz * d / g0.d, 1, 10); positionVideo(); markZoom(); g0.moved = true; } }
+  if (ptrs.size === 2 && st.mode !== 'guide') {
+    const d = ptrDist(); if (!g0.d) return; g0.moved = true;
+    if (hw.mode === 'virtual') {
+      g0.hw = g0.hw ?? hw.disp; const want = g0.hw * g0.dz * d / g0.d;
+      const hz = clamp(want, hw.min, hw.max); st.dz = clamp(want / hz, 1, 10);
+      if (Math.abs(hz - hw.disp) > 0.02 && !st.pinchBusy) { st.pinchBusy = true; applyHw(hz).finally(() => { st.pinchBusy = false; markZoom(); }); }
+    } else st.dz = clamp(g0.dz * d / g0.d, 1, 10);
+    positionVideo(); markZoom();
+  }
   else if (ptrs.size === 1) {
     const dy = p.y - p.sy;
     if (Math.abs(dy) > 14 && Math.abs(dy) > Math.abs(p.x - p.sx)) { g0.moved = true; st.ev = clamp(Math.round((g0.ev - dy / 120) * 10) / 10, -2, 2); applyEV(); }
@@ -705,13 +714,15 @@ $('#btnStart').onclick = async () => {
   } catch (e) { loader(''); $('#startNote').textContent = 'Camera blocked: ' + (e.message || e) + '. Allow camera access in Settings › Safari › Camera.'; }
 };
 $('#btnShutter').onclick = () => {
-  if (set.nativeCapture && st.mode === 'guide' && st.tr && st.tr.trusted) {
-    st.native = { ref: imgData(grab(360, undefined, document.createElement('canvas'))), region: { ...st.tr.region }, disp: hw.disp, mirror: st.mirror, ev: caps.exposureCompensation ? 0 : st.ev, title: st.target?.title };
+  if (set.nativeCapture && (st.mode === 'live' || (st.mode === 'guide' && st.tr && st.tr.trusted))) {
+    const region = st.mode === 'guide' ? { ...st.tr.region } : viewRect();
+    st.native = { ar: st.ar, guided: st.mode === 'guide', ref: imgData(grab(360, undefined, document.createElement('canvas'))), region, disp: hw.disp, mirror: st.mirror, ev: caps.exposureCompensation ? 0 : st.ev, title: st.target?.title };
     $('#nativeIn').setAttribute('capture', st.mirror ? 'user' : 'environment');
     $('#nativeIn').click(); return;
   }
   capture();
 };
+window.addEventListener('focus', () => setTimeout(async () => { const t = stream && stream.getVideoTracks()[0]; if (st.screen === 'cam' && (!t || t.muted || t.readyState === 'ended')) { try { await openCamera(hw.mode === 'virtual' ? lenses.virtual?.id : hw.lensId); if (hw.mode === 'virtual') await applyHw(hw.disp); } catch (err) {} } }, 500));
 $('#nativeIn').onchange = async (e) => {
   const f = e.target.files[0]; e.target.value = ''; if (!f || !st.native) return;
   const N = st.native; st.native = null;
@@ -722,16 +733,18 @@ $('#nativeIn').onchange = async (e) => {
     const t = new Tracker(); t.init(N.ref, N.region);
     // scale between the live view and the native photo from their focal lengths (iPhone main lens ≈ 26 mm)
     let f35 = null; try { f35 = readFocal35(new Uint8Array(await f.slice(0, 131072).arrayBuffer())); } catch (err) {}
-    const s = (f35 || 26) / (26 * (N.disp || 1)), r = N.region, cx = (r.x + r.w / 2 - 0.5) * s + 0.5, cy = (r.y + r.h / 2 - 0.5) * s + 0.5;
+    const ref = f35 && f35 >= 21 && f35 <= 29 ? f35 : 26; // native 1× = the live main lens
+    const s = (f35 || ref) / (ref * (N.disp || 1)), r = N.region, cx = (r.x + r.w / 2 - 0.5) * s + 0.5, cy = (r.y + r.h / 2 - 0.5) * s + 0.5;
     const small = imgData(scaled(c, 480));
     const res = t.locate(small, { x: cx - (r.w * s) / 2, y: cy - (r.h * s) / 2, w: r.w * s, h: r.h * s });
     let crop = null;
     if (res && res.conf > 0.5) {
       // keep the shape: if the framing pokes outside the photo, shrink both sides together around its centre
       const q = res.region, qcx = q.x + q.w / 2, qcy = q.y + q.h / 2;
-      const k = Math.min(1, 1 / q.w, 1 / q.h, (2 * Math.min(qcx, 1 - qcx)) / q.w, (2 * Math.min(qcy, 1 - qcy)) / q.h);
-      const w = q.w * k, h = q.h * k;
-      if (k > 0.6) crop = { x: clamp(qcx - w / 2, 0, 1 - w), y: clamp(qcy - h / 2, 0, 1 - h), w, h, i: 'guided' };
+      const qh = (q.w * c.width) / (c.height * (N.ar || 0.75)); // exact chosen aspect in the native photo
+      const k = Math.min(1, 1 / q.w, 1 / qh, (2 * Math.min(qcx, 1 - qcx)) / q.w, (2 * Math.min(qcy, 1 - qcy)) / qh);
+      const w = q.w * k, h = qh * k;
+      if (k > 0.6) crop = { x: clamp(qcx - w / 2, 0, 1 - w), y: clamp(qcy - h / 2, 0, 1 - h), w, h, i: N.guided ? 'guided' : 'view' };
     }
     const blob = f; let recId = null;
     try { recId = await store.add({ blob, thumb: scaledThumb(c), t: Date.now(), w: c.width, h: c.height, original: true }); } catch (err) {}
@@ -960,7 +973,9 @@ $('#edClose').onclick = async () => {
   backToCam();
 };
 $('#edKeep').onclick = () => backToCam();
-function backToCam() { if (stream) { show('cam'); layout(); } else show('start'); }
+function releaseEditor() { try { if (E && E.orig) { E.orig.width = 0; E.orig.height = 0; } if (E) E.cache = null; } catch (e) {} }
+function backToCam() {
+  releaseEditor(); if (stream) { show('cam'); layout(); } else show('start'); }
 
 // save (replaces the auto-saved original with the edited photo)
 async function toJpeg(canvas, q = 0.93) { return new Promise((r) => canvas.toBlob(r, 'image/jpeg', q)); }
